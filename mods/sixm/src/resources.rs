@@ -196,6 +196,7 @@ struct SlopAuthLanding {
 }
 impl SlopAuthLanding {
     fn request(&mut self, at: Vector3, spawn: bool) {
+        if self.stage == 5 { self.exiting=None; self.exit_task=false; }
         self.target = Some(at);
         self.stage = if spawn { 2 } else { 1 };
         self.since = Some(std::time::Instant::now());
@@ -314,6 +315,10 @@ fn slop_auth_deadline_covers_unready_vehicle_and_destination_without_restarting(
         assert!(slop_auth_arrival_expired(stage,Duration::from_secs(120)));
     }
     for stage in [0,1,4,5] {assert!(!slop_auth_arrival_expired(stage,Duration::from_secs(120)));}
+    let mut landing=SlopAuthLanding::default();
+    landing.stage=5;landing.exit_task=true;
+    landing.request(Vector3::new(1.0,2.0,3.0),true);
+    assert_eq!(landing.stage,2);assert!(!landing.exit_task);assert!(landing.requested.is_some());
 }
 
 fn slop_auth_ground(expected: f32, ground: f32) -> bool {
