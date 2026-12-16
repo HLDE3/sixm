@@ -21,6 +21,18 @@ fn point(status: u8, xyz: [f32; 3]) -> Option<Vector3> {
         .then(|| Vector3::new(xyz[0], xyz[1], xyz[2]))
 }
 
+fn original_or_vodka(base: usize) -> bool {
+    let Some(head) = bytes::<12>(base + UPDATE) else { return false; };
+    if head == [0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53] { return true; }
+    // VODKA's mouse-map hook replaces the first eight bytes with a preserving
+    // detour. Keep calling that entry, never its trampoline or an unhooked copy.
+    if head[0] != 0xe9 || head[5..] != [0x90,0x90,0x90,0x56,0x57,0x55,0x53] { return false; }
+    let relative = i32::from_le_bytes(head[1..5].try_into().unwrap());
+    let Some(target) = (base + UPDATE + 5).checked_add_signed(relative as isize) else { return false; };
+    bytes::<18>(target) == Some([0x9c,0x50,0x51,0x52,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,0x48,0x81,0xec,0x88,0,0])
+        && bytes::<16>(base + UPDATE + 8) == Some([0x56,0x57,0x55,0x53,0x48,0x81,0xec,0x88,1,0,0,0xc5,0xf8,0x29,0xb4,0x24])
+}
+
 // The original virtual method uses RCX (the component), returns no meaningful
 // value, and does not use incoming floating-point or stack parameters.
 unsafe extern "system" fn observe(component: usize) {
@@ -55,7 +67,6 @@ pub(crate) fn install() {
         TRIED.get_or_init(|| {
             // Actual map input call sites, cursor-result accessor and owner accessor.
             let guards: &[(usize, &[u8])] = &[
-                (UPDATE, &[0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53]),
                 (0x2325179, &[0x48,0x8b,0x49,0x30,0xe8,0x9e,0xee,0xff,0xff]),
                 (0x2325187, &[0x48,0x8d,0x90,0xc0,1,0,0]),
                 (0x530dc70, &[0x48,0x8b,0x41,0x10,0xc3]),
@@ -66,7 +77,7 @@ pub(crate) fn install() {
             if !guards.iter().all(|(rva, want)| {
                 let mut got = [0; 16];
                 crate::pool::copy(base + rva, &mut got[..want.len()]) && &got[..want.len()] == *want
-            }) || ptr(base + SLOT) != Some(base + UPDATE) { return; }
+            }) || !original_or_vodka(base) || ptr(base + SLOT) != Some(base + UPDATE) { return; }
             ORIGINAL.store(base + UPDATE, Ordering::Release);
             if unsafe { replace(base + SLOT, observe as *const () as usize) } {
                 PATCHED.store(base + SLOT, Ordering::Release);
