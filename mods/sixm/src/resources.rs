@@ -2820,6 +2820,13 @@ impl Runtime {
     /// The game's functions for a resource's scripts.
     fn api(&self, m: &Mod, vm: &Vm, b: &Bundle) -> Result<(), String> {
         if b.name == "slop-core" {
+            vm.function("", "map_cursor", move |lua, ()| {
+                use mlua::IntoLuaMulti;
+                match crate::map_cursor::coords() {
+                    Ok(point) => (point.x, point.y, point.z).into_lua_multi(lua),
+                    Err(reason) => (Value::Nil, reason).into_lua_multi(lua),
+                }
+            })?;
             crate::auth_session::register_user(m, vm, kept_file(&m.data_dir(), self.server.as_deref(), &b.name)?.with_extension("session.dpapi"))?;
         }
         let name = b.name.clone();

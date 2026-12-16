@@ -71,6 +71,7 @@ mod net;
 mod arrival;
 mod npcs;
 mod map_visibility;
+mod map_cursor;
 mod live_pause;
 mod nui;
 #[cfg(windows)]
@@ -407,6 +408,7 @@ fn main(m: Mod, provider: *const ()) {
         }
         // The server's resources (they take the network's events net's
         // tick queued, and the typed text), then the console (F9).
+        map_cursor::install();
         timed(&ticker, "resources", || net::with_client_or_none(|c| resources::tick(&ticker, c, c.map(|c| c.view()))));
         low_fps::part(frame, "things", || things::tick(&ticker));
         timed(&ticker, "held", || held::tick(&ticker));
@@ -432,6 +434,7 @@ fn main(m: Mod, provider: *const ()) {
     m.on_unload(titlecrash::stop);
     ending::start(&m);
     m.on_unload(ending::unhook);
+    m.on_unload(map_cursor::uninstall);
     crash_place::start(&m);
     m.on_unload(crash_place::stop);
     m.on_unload(pose::unhook);

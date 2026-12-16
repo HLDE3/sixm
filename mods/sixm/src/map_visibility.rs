@@ -64,6 +64,10 @@ pub(crate) fn open() -> bool {
     }
     m.hidden
 }
+/// Positive map evidence for actions that use the cursor; pause alone is insufficient.
+pub(crate) fn map_open() -> bool {
+    sample().is_some_and(|apps| apps[0] == App::Phase(2))
+}
 /// Unlike chat visibility, control ownership requires positive evidence
 /// on this tick. Do not assume a missing registry or transitional page is safe.
 #[cfg(windows)]
