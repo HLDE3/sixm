@@ -18,6 +18,29 @@ pub fn notifications() -> bool {
     *ENABLED
 }
 
+/// Optional stock tools are left on disk and on the server. Their client
+/// scripts/pages are not started, so hidden menus cannot capture input.
+pub fn resource_enabled(name: &str) -> bool {
+    static STOCK_MENUS: LazyLock<bool> =
+        LazyLock::new(|| enabled(std::env::var("SIXM_STOCK_MENUS").ok().as_deref()));
+    *STOCK_MENUS || !stock_menu_resource(name)
+}
+
+fn stock_menu_resource(name: &str) -> bool {
+    matches!(name, "peds" | "roster" | "race" | "voice" | "weapons"
+        | "moderation" | "car-tools" | "god" | "waypoint")
+}
+
+#[test]
+fn stock_menu_filter_keeps_chat_auth_and_gameplay_resources() {
+    for name in ["chat", "slop-core", "save", "traffic", "playerblips", "custom-menu"] {
+        assert!(!stock_menu_resource(name), "{name} must remain available");
+    }
+    for name in ["peds", "roster", "race", "voice", "weapons", "moderation", "car-tools", "god", "waypoint"] {
+        assert!(stock_menu_resource(name), "{name} supplies stock menu tools");
+    }
+}
+
 #[test]
 fn presentation_defaults_on_and_requires_explicit_zero() {
     for value in [None, Some(""), Some("1"), Some("false")] {

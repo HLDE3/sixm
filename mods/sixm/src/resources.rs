@@ -2337,6 +2337,12 @@ impl Runtime {
 
     /// Runs resource `r` from the cache, or asks for it.
     fn want(&mut self, m: &Mod, client: Option<&Client>, r: ResourceRef) {
+        if !crate::presentation::resource_enabled(&r.name) {
+            self.wanted.remove(&r.name);
+            self.stop(m, &r.name);
+            m.log(&format!("resources: {} disabled by SIXM_STOCK_MENUS=0", r.name));
+            return;
+        }
         if self.running.get(&r.name).is_some_and(|x| x.hash == r.hash) {
             return;
         }
@@ -2452,6 +2458,9 @@ impl Runtime {
     fn start(&mut self, m: &Mod, b: Bundle) {
         let name = b.name.clone();
         self.stop(m, &name);
+        if !crate::presentation::resource_enabled(&name) {
+            return;
+        }
         let made = (|| -> Result<Vm, String> {
             let log_m = m.clone();
             let channel = name.clone();
@@ -4269,6 +4278,27 @@ mod input_tests {
         assert!(crate::combat::holding("health-test-bus"));
         crate::combat::release_hold("health-test-bus");
         assert!(!crate::combat::holding("health-test-bus"));
+    }
+
+    #[test]
+    #[ignore = "run in a separate process with SIXM_STOCK_MENUS=0"]
+    fn stock_menus_skip_scripts_but_chat_and_auth_keep_input() {
+        use super::Runtime;
+        assert_eq!(std::env::var("SIXM_STOCK_MENUS").as_deref(), Ok("0"));
+        let m = larp_mod_api::Mod::new(&bare_host::API, "presentation-test").unwrap();
+        let mut rt = Runtime::default();
+        for name in ["peds", "roster", "race", "voice", "weapons", "moderation", "car-tools", "god", "waypoint", "chat", "slop-core"] {
+            rt.start(&m, larp_net::Bundle::new(
+                name,
+                vec!["main.luau".into()],
+                [("main.luau".to_owned(), "input.capture(true)".to_owned())].into(),
+            ));
+        }
+        assert_eq!(rt.running.keys().map(String::as_str).collect::<Vec<_>>(), ["chat", "slop-core"]);
+        let shared = rt.shared.borrow();
+        assert_eq!(shared.capture.len(), 2);
+        assert!(shared.capture.contains_key("chat"));
+        assert!(shared.capture.contains_key("slop-core"));
     }
 
     /// Resources in the game call each other's functions once they run, and
