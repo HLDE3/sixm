@@ -2820,7 +2820,7 @@ impl Runtime {
     /// The game's functions for a resource's scripts.
     fn api(&self, m: &Mod, vm: &Vm, b: &Bundle) -> Result<(), String> {
         if b.name == "slop-core" {
-            crate::auth_session::register(vm, kept_file(&m.data_dir(), self.server.as_deref(), &b.name)?.with_extension("session.dpapi"))?;
+            crate::auth_session::register_user(m, vm, kept_file(&m.data_dir(), self.server.as_deref(), &b.name)?.with_extension("session.dpapi"))?;
         }
         let name = b.name.clone();
         // A named VM can only replace its own page. Only the stock F3 VM

@@ -4,6 +4,15 @@ The console binding also accepts `Backtick` (Windows VK_OEM_3, 0xC0).
 The SlopRP client profile assigns it to the console and moves roster to F9.
 Other console keys and the fixed Ctrl+Shift+F8 recovery gesture still work.
 
+Remembered SlopRP credentials use `SLOPRP_USER_DATA_DIR/auth/<certificate>/session.dpapi`.
+The SlopRP launcher sets the root to the real user's `%LOCALAPPDATA%/SlopRP`
+before isolating the runtime's LOCALAPPDATA. Without the override the native
+module uses `%LOCALAPPDATA%/SlopRP`. Current-user DPAPI and certificate scoping
+are retained. The first resource load migrates a valid legacy project token by
+decrypting with its old path and re-encrypting with its new path, then removes
+the old file. A valid destination is kept. Failed migration does not stop the
+password sign-in screen; credentials are never logged.
+
 This modified client adds three process environment settings, read once per DLL load:
 
 - `SIXM_BUILTIN_MENU=0` disables the startup server browser, F8/pad menu,
