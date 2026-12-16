@@ -378,8 +378,9 @@ fn validate(p: &Profile) -> Result<(), String> {
             && b.key != 0
             && !(vk::F1..=vk::F12).contains(&b.key)
             && ![vk::HOME, vk::END, vk::INSERT, vk::DELETE].contains(&b.key)
+            && !(*action == Console && b.key == 0xC0)
         {
-            return Err(format!("{label}: use F1–F12, Home, End, Insert or Delete."));
+            return Err(format!("{label}: use F1–F12, Home, End, Insert or Delete (console also accepts Backtick)."));
         }
         if matches!(
             action,
@@ -900,6 +901,18 @@ pub fn command(m: &Mod, action: Option<&str>, key: Option<&str>) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slop_console_uses_backtick_without_a_roster_conflict() {
+        let mut p = defaults();
+        p[Console as usize].key = 0xC0;
+        p[Roster as usize].key = vk::F9;
+        assert_eq!(p[Console as usize].key, 0xC0);
+        assert_eq!(p[Roster as usize].key, vk::F9);
+        assert!(validate(&p).is_ok());
+        let mut p = p;
+        p[Menu as usize].key = 0xC0;
+        assert!(validate(&p).is_err());
+    }
     #[test]
     fn recovery_wins_over_rebound_ride_but_plain_f8_still_works() {
         let mut p = defaults();

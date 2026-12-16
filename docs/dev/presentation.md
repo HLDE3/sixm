@@ -1,5 +1,9 @@
 # Built-in presentation settings (SlopRP fork)
 
+The console binding also accepts `Backtick` (Windows VK_OEM_3, 0xC0).
+The SlopRP client profile assigns it to the console and moves roster to F9.
+Other console keys and the fixed Ctrl+Shift+F8 recovery gesture still work.
+
 This modified client adds three process environment settings, read once per DLL load:
 
 - `SIXM_BUILTIN_MENU=0` disables the startup server browser, F8/pad menu,
