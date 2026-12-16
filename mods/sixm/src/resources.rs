@@ -189,13 +189,19 @@ struct SlopAuthLanding {
     ped: Option<larp_mod_api::Guid>,
     since: Option<std::time::Instant>,
     stable: Option<(f32, std::time::Instant)>,
+    exiting: Option<(larp_mod_api::Guid, std::time::Instant)>,
+    exit_task: bool,
+    reason: &'static str,
+    requested: Option<std::time::Instant>,
 }
 impl SlopAuthLanding {
     fn request(&mut self, at: Vector3, spawn: bool) {
         self.target = Some(at);
         self.stage = if spawn { 2 } else { 1 };
         self.since = Some(std::time::Instant::now());
+        self.requested = self.since;
         self.stable = None;
+        self.reason = "";
     }
     fn freeze(m: &Mod, ped: larp_mod_api::Guid, on: bool) -> bool {
         let _ = m.call(larp_mod_api::natives::FREEZE_ENTITY_POSITION,
@@ -213,9 +219,36 @@ impl SlopAuthLanding {
     }
     fn tick(&mut self, m: &Mod) {
         use larp_mod_api::{Args, natives as n, script::entity};
-        if self.stage == 0 || self.stage == 4 { return; }
+        if self.stage == 0 || self.stage == 4 || self.stage == 5 { return; }
+        // Check the deadline before every readiness branch, including missing ped/seat.
+        let elapsed = self.requested.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+        if slop_auth_arrival_expired(self.stage, elapsed) {
+            self.stage = 5;
+            self.note(m,"arrival timeout");
+            return;
+        }
         let Some(ped) = game::player_ped(m) else { return };
-        if game::in_any_vehicle(m, ped) != Some(false) { let _ = crate::world::stop(m, ped); return; }
+        if self.origin.is_none() { self.origin = game::coords(m, ped); }
+        match game::in_any_vehicle(m,ped) {
+            Some(false) => { self.exiting = None; self.exit_task = false; }
+            Some(true) => {
+                self.note(m,"leaving restored vehicle");
+                let Some(car) = crate::world::vehicle_of(m,ped) else { return };
+                let _ = crate::world::set_velocity(m,car,Vector3::default());
+                if self.exiting.is_none_or(|(was,_)| was != car) {
+                    // Same verified detachment path used by SixM's entity retirement.
+                    let _ = crate::world::stop(m,ped);
+                    let _ = crate::world::detach_for_retirement(m,ped,false);
+                    self.exiting = Some((car,std::time::Instant::now()));
+                    self.exit_task = false;
+                } else if !self.exit_task && self.exiting.is_some_and(|(_,at)|at.elapsed().as_secs()>=1) {
+                    let _ = m.call(n::TASK_LEAVE_VEHICLE,&Args::new().guid(ped).guid(car).int(0).guid(larp_mod_api::Guid::NONE).u64(0).int(0));
+                    self.exit_task = true;
+                }
+                return;
+            }
+            None => { self.note(m,"waiting for vehicle state"); return; }
+        }
         if self.ped != Some(ped) {
             if let Some(old) = self.ped { Self::freeze(m, old, false); }
             self.ped = Some(ped);
@@ -225,9 +258,8 @@ impl SlopAuthLanding {
         if self.origin.is_none() { return; }
         if !Self::freeze(m, ped, true) { self.stage = 5; return; }
         let Some(mut at) = self.target else { return };
-        let elapsed = self.since.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-        if (self.stage == 2 || self.stage == 3) && elapsed.as_secs() > 55 { self.stage = 5; }
         if self.stage == 2 {
+            self.note(m,"probing destination ground");
             let probe = Vector3::new(at.x, at.y, at.z + 80.0);
             let mut z = [f32::NAN; 8];
             let mut normal = [0.0f32; 8];
@@ -241,6 +273,7 @@ impl SlopAuthLanding {
                         self.target = Some(at);
                         self.stage = 3;
                         self.since = Some(std::time::Instant::now());
+                        self.note(m,"waiting for destination collision");
                     }
                     Some((before, _)) if (before - z[0]).abs() < 0.2 => {}
                     _ => self.stable = Some((z[0], std::time::Instant::now())),
@@ -260,9 +293,27 @@ impl SlopAuthLanding {
             if height.is_some_and(|h| (0.0..=2.0).contains(&h)) && Self::freeze(m, ped, false) {
                 self.stage = 4;
                 self.origin = None;
+                self.note(m,"arrival ready");
             }
         }
     }
+    fn note(&mut self,m:&Mod,reason:&'static str) {
+        if self.reason != reason { self.reason=reason; m.log(&format!("auth landing: {reason}")); }
+    }
+}
+
+fn slop_auth_arrival_expired(stage:u8,elapsed:std::time::Duration)->bool {
+    matches!(stage,2|3) && elapsed >= std::time::Duration::from_secs(55)
+}
+#[test]
+fn slop_auth_deadline_covers_unready_vehicle_and_destination_without_restarting() {
+    use std::time::Duration;
+    for stage in [2,3] {
+        assert!(!slop_auth_arrival_expired(stage,Duration::from_secs(54)));
+        assert!(slop_auth_arrival_expired(stage,Duration::from_secs(55)));
+        assert!(slop_auth_arrival_expired(stage,Duration::from_secs(120)));
+    }
+    for stage in [0,1,4,5] {assert!(!slop_auth_arrival_expired(stage,Duration::from_secs(120)));}
 }
 
 fn slop_auth_ground(expected: f32, ground: f32) -> bool {
