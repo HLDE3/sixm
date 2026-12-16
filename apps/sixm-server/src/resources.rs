@@ -460,6 +460,7 @@ fn slop_auth_closes_on_expiry_or_missing_resource() {
 }
 struct Host {
     auth_leases: std::rc::Rc<std::cell::RefCell<BTreeMap<u32, Instant>>>,
+    public_players: BTreeMap<u32, larp_net::PlayerInfo>,
     db: crate::database::Engine,
     session: std::rc::Rc<std::cell::Cell<Option<(Option<u64>, Instant)>>>,
     handle: Handle,
@@ -754,6 +755,7 @@ impl Host {
             commands: Default::default(),
             refusal_log: Default::default(),
             auth_leases: Default::default(),
+            public_players: Default::default(),
         }
     }
 
@@ -824,6 +826,7 @@ impl Host {
                 }
             }
             self.do_later();
+            self.reconcile_auth();
             self.sample_places();
             self.projection.tick(&self.handle,&self.world);
         }
@@ -833,8 +836,11 @@ impl Host {
         match i {
             In::Joined(p) => {
                 self.auth_leases.borrow_mut().remove(&p.id);
+                if let Some(old) = self.public_players.remove(&p.id) {
+                    self.fire_public("player_left", &[player_json(&old, None, None, None, None)]);
+                }
                 let player = player_json(&p, None, self.handle.zone(p.id), self.handle.fluxer(p.id), None);
-                self.fire_all("player_joined", &[player]);
+                self.fire_auth("player_joined", &[player]);
             }
             In::Settle(done) => {
                 // Stop callbacks can still submit their final saves. Only then
@@ -847,11 +853,16 @@ impl Host {
             }
             In::Left(p) => {
                 self.auth_leases.borrow_mut().remove(&p.id);
+                if let Some(old) = self.public_players.remove(&p.id) {
+                    self.fire_public("player_left", &[player_json(&old, None, None, None, None)]);
+                }
                 let player = player_json(&p, None, self.handle.zone(p.id), None, None);
-                self.fire_all("player_left", &[player]);
+                self.fire_auth("player_left", &[player]);
                 let _ = self.unknown_events.remove(&p.id);
             }
             In::Died { player, killer, weapon } => {
+                if !self.auth_admitted(player.id) { return; }
+                let player = self.handle.player(player.id).map(|(p,_)| p).unwrap_or(player);
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);
                 let mut death = serde_json::json!({"weapon": weapon});
                 if let Some(k) = killer {
@@ -860,6 +871,8 @@ impl Host {
                 self.fire_all("player_died", &[p, death]);
             }
             In::Respawned(player) => {
+                if !self.auth_admitted(player.id) { return; }
+                let player = self.handle.player(player.id).map(|(p,_)| p).unwrap_or(player);
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);
                 self.fire_all("player_respawned", &[p]);
             }
@@ -1093,7 +1106,7 @@ impl Host {
     }
 
     fn stop(&mut self, name: &str) -> String {
-        if name == "slop-core" { self.auth_leases.borrow_mut().clear(); }
+        if name == "slop-core" { self.clear_auth(); }
         match self.running.remove(name) {
             Some(r) => {
                 if name == VOICE_RESOURCE { self.handle.set_voice_policy(None); }
@@ -1114,7 +1127,7 @@ impl Host {
 
     /// Loads resource `name` (again, if running).
     fn start(&mut self, name: &str) -> String {
-        if name == "slop-core" { self.auth_leases.borrow_mut().clear(); }
+        if name == "slop-core" { self.clear_auth(); }
         if !good_name(name) {
             return format!("`{name}` is no resource name (letters, digits, - and _)");
         }
@@ -1235,11 +1248,48 @@ impl Host {
         slop_auth_lease_valid(self.running.contains_key("slop-core"), self.auth_leases.borrow().get(&id).copied())
     }
 
+    fn fire_auth(&self, event: &str, args: &[Json]) {
+        if let Some(r) = self.running.get("slop-core") {
+            for e in r.vm.fire(event, args) { (self.log)(format!("[slop-core] error: {e}")); }
+        }
+    }
+    fn fire_public(&self, event: &str, args: &[Json]) {
+        for (name, r) in self.running.iter().filter(|(name,_)| name.as_str() != "slop-core") {
+            for e in r.vm.fire(event, args) { (self.log)(format!("[{name}] error: {e}")); }
+        }
+    }
+    fn clear_auth(&self) {
+        self.auth_leases.borrow_mut().clear();
+        for p in self.handle.players() {
+            self.handle.slop_auth_identity(p.id, 0, None);
+            if let Some(zone) = p.id.checked_add(1_000_000) { self.handle.set_zone(p.id, zone); }
+        }
+    }
+    fn reconcile_auth(&mut self) {
+        let gone: Vec<_> = self.public_players.keys().copied().filter(|id| !self.auth_admitted(*id) || self.handle.player(*id).is_none()).collect();
+        for id in gone {
+            if let Some(old) = self.public_players.remove(&id) {
+                self.handle.slop_auth_identity(id, 0, None);
+                if let Some(zone) = id.checked_add(1_000_000) { self.handle.set_zone(id, zone); }
+                self.fire_public("player_left", &[player_json(&old, None, None, None, None)]);
+            }
+        }
+        for p in self.handle.players() {
+            if self.auth_admitted(p.id) && !self.public_players.contains_key(&p.id) {
+                self.public_players.insert(p.id, p.clone());
+                self.fire_public("player_joined", &[player_json(&p, None, self.handle.zone(p.id), None, None)]);
+            }
+        }
+    }
+
     fn api(&self, vm: &Vm, instance: Arc<()>) -> Result<(), String> {
         if vm.name() == "slop-core" {
             let leases = self.auth_leases.clone();
-            vm.function("auth", "admit", move |_, (id, seconds): (u32, u32)| {
+            let h = self.handle.clone();
+            vm.function("auth", "admit", move |_, (id, seconds, name): (u32, u32, Option<String>)| {
                 if seconds > 10 { return Err(mlua::Error::runtime("lease exceeds 10 seconds")); }
+                if !h.slop_auth_identity(id, seconds, name.as_deref()) { return Err(mlua::Error::runtime("account name required for admission")); }
+                if seconds == 0 { if let Some(zone) = id.checked_add(1_000_000) { h.set_zone(id, zone); } }
                 let mut leases = leases.borrow_mut();
                 if seconds == 0 { leases.remove(&id); }
                 else { leases.insert(id, Instant::now() + Duration::from_secs(seconds as u64)); }
@@ -1268,14 +1318,21 @@ impl Host {
             vm.function("voice", "leave", move |_, (id, channel): (u32, u32)| Ok(h.leave_voice_channel(id, channel)))?;
         }
         let h = self.handle.clone();
+        let auth_owner = vm.name() == "slop-core";
         vm.function("net", "emit", move |lua, (target, name, args): (i64, String, Variadic<Value>)| {
-            let to = if target < 0 { Target::All } else { Target::Player(target as u32) };
-            h.emit(to, &name, to_json(lua, args)?);
+            let args = to_json(lua, args)?;
+            for p in h.players() {
+                if target >= 0 && target as u32 != p.id { continue; }
+                if h.slop_auth_admitted(p.id) || (auth_owner && target >= 0 && matches!(name.as_str(), "slop:auth:state" | "slop:auth:result")) {
+                    h.emit(Target::Player(p.id), &name, args.clone());
+                }
+            }
             Ok(())
         })?;
         let h = self.handle.clone();
+        let auth_owner = vm.name() == "slop-core";
         vm.function("", "players", move |lua, ()| {
-            let list: Vec<Json> = h.players().iter().map(|p| {
+            let list: Vec<Json> = h.players().iter().filter(|p| auth_owner || h.slop_auth_admitted(p.id)).map(|p| {
                 let mut j = player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id));
                 with_weapon(&mut j, h.weapon(p.id));
                 j
@@ -1310,7 +1367,8 @@ impl Host {
             })?;
         }
         let h = self.handle.clone();
-        vm.function("", "player", move |lua, id: u32| match h.player(id) {
+        let auth_owner = vm.name() == "slop-core";
+        vm.function("", "player", move |lua, id: u32| match h.player(id).filter(|_| auth_owner || h.slop_auth_admitted(id)) {
             Some((p, pos)) => {
                 let mut j = player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id));
                 with_weapon(&mut j, h.weapon(id));
@@ -1620,6 +1678,77 @@ mod slop_auth_tests {
         events.iter().any(|e| matches!(e, Event::Script { name, .. } if name == expected))
     }
     #[test]
+    fn slop_auth_hides_pending_players_broadcasts_and_transport_names() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(larp_net::server::start(
+            larp_net::server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() }, |_| {}
+        )).unwrap();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("slop-auth-visibility-{}-{nonce}",std::process::id()));
+        for name in ["slop-core", "game-fixture"] {
+            std::fs::create_dir_all(directory.join(name)).unwrap();
+            std::fs::write(directory.join(name).join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+        }
+        std::fs::write(directory.join("slop-core/server.luau"), r#"
+            register_command("identityfixture",function(source,args)
+                if source~=0 then return end
+                local id,seconds=tonumber(args[1]),tonumber(args[2])
+                auth.admit(id,seconds,args[3])
+                if seconds>0 then set_zone(id,0) end
+            end)
+            net.on("slop:auth:ready",function(source)net.emit(source,"slop:auth:state",{pending=true})end)
+        "#).unwrap();
+        std::fs::write(directory.join("game-fixture/server.luau"), r#"
+            on("player_joined",function(p)net.emit(-1,"fixture:joined",p.name)end)
+            on("player_left",function(p)net.emit(-1,"fixture:left",p.name)end)
+            register_command("broadcastfixture",function(source,args)
+                if source~=0 then return end
+                net.emit(-1,"fixture:broadcast",players())
+                net.emit(tonumber(args[1]),"fixture:direct",players())
+                net.emit(tonumber(args[1]),"slop:auth:state",{forged=true})
+                notice(tonumber(args[1]),"private fixture notice")
+            end)
+        "#).unwrap();
+        let resources = Resources::start(&server, directory.to_owned(), Admins::default(), |_| {});
+        let pending = Client::connect(&server.addr.to_string(), "TransportSecretA", Identity::generate().unwrap()).unwrap();
+        events(&pending,300);let pending_id=pending.view().id.unwrap();
+        assert!(!server.handle().set_zone(pending_id,0));
+        assert_eq!(server.handle().zone(pending_id),pending_id.checked_add(1_000_000));
+        let active = Client::connect(&server.addr.to_string(), "TransportSecretB", Identity::generate().unwrap()).unwrap();
+        events(&active,250);let active_id=active.view().id.unwrap();
+        resources.console(&format!("identityfixture {active_id} 8 Account_B"));
+        let announced=events(&active,200);
+        assert!(announced.iter().any(|e| matches!(e,Event::Script{name,args} if name=="fixture:joined" && args==&vec![serde_json::json!("Account_B")])));
+        assert_eq!(active.view().account_name.as_deref(),Some("Account_B"));
+        assert!(!events(&pending,100).iter().any(|e| matches!(e,Event::Script{..}|Event::Joined(_)|Event::Notice(_))));
+        assert!(pending.view().players.is_empty());
+        assert!(!active.view().players.contains_key(&pending_id));
+        pending.ping(active_id);
+        assert!(!events(&active,100).iter().any(|e|matches!(e,Event::PingedBy(_))));
+        resources.console(&format!("broadcastfixture {pending_id}"));
+        let private=events(&pending,150);
+        assert!(!heard(&private,"fixture:broadcast") && !heard(&private,"fixture:direct") && !heard(&private,"slop:auth:state"));
+        assert!(!private.iter().any(|e| matches!(e,Event::Notice(_))));
+        assert!(heard(&events(&active,50),"fixture:broadcast"));
+        pending.emit("slop:auth:ready",Vec::new());
+        assert!(heard(&events(&pending,100),"slop:auth:state"));
+        resources.console(&format!("identityfixture {pending_id} 8 Account_A"));
+        events(&pending,200);let public=events(&active,100);
+        assert_eq!(active.view().players.get(&pending_id).map(|p|p.name.as_str()),Some("Account_A"));
+        assert_eq!(pending.view().players.get(&active_id).map(|p|p.name.as_str()),Some("Account_B"));
+        assert_eq!(pending.view().account_name.as_deref(),Some("Account_A"));
+        pending.ping(active_id);
+        assert!(events(&active,100).iter().any(|e|matches!(e,Event::PingedBy(id) if *id==pending_id)));
+        assert!(!format!("{public:?}").contains("TransportSecret"));
+        resources.console(&format!("identityfixture {pending_id} 0"));
+        let left=events(&active,150);events(&pending,50);
+        assert!(!active.view().players.contains_key(&pending_id));
+        assert!(left.iter().any(|e|matches!(e,Event::Script{name,args} if name=="fixture:left" && args==&vec![serde_json::json!("Account_A")])));
+        resources.console(&format!("broadcastfixture {pending_id}"));
+        assert!(!heard(&events(&pending,100),"fixture:broadcast"));
+        drop(pending);drop(active);drop(resources);drop(server);
+    }
+    #[test]
     fn slop_auth_real_quic_commands_events_expiry_and_resource_stop() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let server = rt.block_on(larp_net::server::start(
@@ -1633,9 +1762,9 @@ mod slop_auth_tests {
         }
         std::fs::write(directory.join("slop-core/server.luau"), r#"
             register_command("fixtureadmit", function(source,args)
-                if source == 0 then auth.admit(tonumber(args[1]),tonumber(args[2])) end
+                if source == 0 then auth.admit(tonumber(args[1]),tonumber(args[2]),"Account_" .. args[1]) end
             end)
-            net.on("slop:auth:ready",function(source) net.emit(source,"fixture:auth-ready") end)
+            net.on("slop:auth:ready",function(source) net.emit(source,"slop:auth:state") end)
         "#).unwrap();
         std::fs::write(directory.join("game-fixture/server.luau"), r#"
             register_command("fixtureplay",function(source) net.emit(source,"fixture:command") end)
@@ -1656,7 +1785,7 @@ mod slop_auth_tests {
         client.command("fixtureplay");
         client.command(&format!("fixtureadmit {id} 8"));
         let first = events(&client, 250);
-        assert!(heard(&first,"fixture:auth-ready"));
+        assert!(heard(&first,"slop:auth:state"));
         assert!(!heard(&first,"fixture:spoof-ready"));
         assert!(!heard(&first,"fixture:event"));
         assert!(!heard(&first,"fixture:command"));

@@ -304,6 +304,7 @@ struct Peer {
     // A replacement inherits public membership until its own welcome is sent.
     announced: bool,
     info: PlayerInfo,
+    slop_auth_until: Option<Instant>,
     /// Their Fluxer account, where a pass was taken: for the server alone.
     fluxer: Option<crate::fluxer::Account>,
     conn: quinn::Connection,
@@ -1522,12 +1523,30 @@ impl Handle {
     /// Sends event `name` to the client scripts of `to`.
     pub fn emit(&self, to: Target, name: &str, args: Vec<serde_json::Value>) {
         let msg = ServerMsg::Event { name: name.to_owned(), args };
-        match to {
-            Target::All => broadcast(&self.hub, 0, &msg),
-            Target::Player(id) => {
-                send_to(&self.hub, id, msg);
+        let auth = matches!(name, "slop:auth:state" | "slop:auth:result");
+        for (&id, p) in &hub(&self.hub).peers {
+            if matches!(to, Target::Player(wanted) if wanted != id) { continue; }
+            if auth || p.slop_auth_until.is_some_and(|until| until > Instant::now()) {
+                let _ = p.tx.send(msg.clone());
             }
         }
+    }
+
+    /// SlopRP admission and account name are supplied by its trusted server resource.
+    pub fn slop_auth_admitted(&self, id: u32) -> bool {
+        hub(&self.hub).peers.get(&id).is_some_and(|p| p.slop_auth_until.is_some_and(|until| until > Instant::now()))
+    }
+    pub fn slop_auth_identity(&self, id: u32, seconds: u32, name: Option<&str>) -> bool {
+        let mut h = hub(&self.hub);
+        let Some(p) = h.peers.get_mut(&id) else { return false; };
+        if seconds == 0 { p.slop_auth_until = None; return true; }
+        let Some(name) = name.filter(|name| (3..=24).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')) else { return false; };
+        if seconds > 10 { return false; }
+        let changed = p.info.name != name;
+        p.info.name = name.to_owned();
+        p.slop_auth_until = Some(Instant::now() + Duration::from_secs(seconds as u64));
+        if changed { let _ = p.tx.send(ServerMsg::Joined { player: p.info.clone() }); }
+        true
     }
 
     /// The world now, its clock run on.
@@ -1545,6 +1564,7 @@ impl Handle {
 
     /// A line to player `id` alone, from the server.
     pub fn notice(&self, id: u32, text: &str) {
+        if !self.slop_auth_admitted(id) { return; }
         send_to(&self.hub, id, ServerMsg::Notice { text: text.to_owned() });
     }
 
@@ -1596,6 +1616,8 @@ impl Handle {
     pub fn set_zone(&self, id: u32, zone: u32) -> bool {
         let (before, moved) = {
             let mut h = hub(&self.hub);
+            if !h.peers.get(&id).is_some_and(|p| p.slop_auth_until.is_some_and(|t| t > Instant::now()))
+                && id.checked_add(1_000_000) != Some(zone) { return false; }
             (h.zone_of(id), h.set_zone(id, zone))
         };
         if moved && before != zone {
@@ -2380,6 +2402,16 @@ fn send_to(shared: &Shared, to: u32, msg: ServerMsg) -> bool {
     hub(shared).peers.get(&to).is_some_and(|p| p.tx.send(msg).is_ok())
 }
 
+fn slop_auth_peer_message(shared: &Shared, from: u32, to: u32, msg: ServerMsg) {
+    let h = hub(shared);
+    let now = Instant::now();
+    if let (Some(a), Some(b)) = (h.peers.get(&from), h.peers.get(&to)) {
+        if a.zone == b.zone && a.slop_auth_until.is_some_and(|t| t > now) && b.slop_auth_until.is_some_and(|t| t > now) {
+            let _ = b.tx.send(msg);
+        }
+    }
+}
+
 /// Tells the client why it is turned away and waits (a little) for it to
 /// have read that before closing.
 async fn refuse_with(conn: &quinn::Connection, send: &mut quinn::SendStream, reason: String) {
@@ -2965,11 +2997,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             same_build: builds.same.then_some(crate::BUILD),
         };
         let base = crate::proto::checked_body(&welcome, crate::proto::MAX_MESSAGE).map_err(|e| e.to_string())?.len();
-        // A Fluxer name is the account's, not a character name to claim.
-        let name = match (&account, &mut h.character_names) {
-            (None, Some(claims)) => claims.claim(&key, &supplied_name)?,
-            _ => name,
-        };
+        // The transport nickname never becomes a SlopRP character identity.
+        let name = format!("pending_{}", h.ids.get(&key).copied().unwrap_or(h.next_id));
         let id = match h.ids.get(&key) {
             Some(id) => *id,
             None => {
@@ -3001,6 +3030,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // Passed on to the other players, for a link to the profile.
         let fluxer_id = account.as_ref().map(|a| a.id.clone()).filter(|id| crate::fluxer::valid_id(id));
         h.retire_things(id);
+        if let Some(old_zone) = h.peers.get(&id).map(|p| p.zone) {
+            h.tell_zone(old_zone, id, &ServerMsg::Left { id });
+        }
         let stale = h.peers.insert(id, Peer {
             mobility: Default::default(),
             claimed_key,
@@ -3011,6 +3043,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             things: things.map(|_| Default::default()),
             announced,
             info: PlayerInfo { id, name: name.clone(), key: key.clone(), fluxer: fluxer_id.clone() },
+            slop_auth_until: None,
             conn: conn.clone(),
             tx,
             pos: None,
@@ -3077,7 +3110,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         old.conn.close(2u32.into(), b"the same player connected again");
     }
     let fluxer_id = account.as_ref().map(|a| a.id.clone()).filter(|id| crate::fluxer::valid_id(id));
-    let me = PlayerInfo { id, name, key, fluxer: fluxer_id };
+    let me = hub(&shared).peers.get(&id).ok_or_else(|| Error::Protocol("connection disappeared".into()))?.info.clone();
     let reported = build.map_or_else(|| "old".to_owned(), |n| n.to_string());
     log(format!("{from}: #{id} {} ({}) in; {} players build={reported}", me.name, me.short_key(), count));
     if let Some(account) = &account {
@@ -3183,8 +3216,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if actions.take() { hub(&shared).thing_action(id, session, action); }
                     }
                     ClientMsg::Ping { .. } | ClientMsg::Pong { .. } if !pings.take() => {}
-                    ClientMsg::Ping { to, nonce } => { send_to(&shared, to, ServerMsg::Ping { from: id, nonce }); }
-                    ClientMsg::Pong { to, nonce } => { send_to(&shared, to, ServerMsg::Pong { from: id, nonce }); }
+                    ClientMsg::Ping { to, nonce } => { slop_auth_peer_message(&shared, id, to, ServerMsg::Ping { from: id, nonce }); }
+                    ClientMsg::Pong { to, nonce } => { slop_auth_peer_message(&shared, id, to, ServerMsg::Pong { from: id, nonce }); }
                     ClientMsg::Event { name, args } if name == "sixm:voice:wideband" && args.is_empty() => {
                         if let Some(peer) = hub(&shared).peers.get_mut(&id) { peer.voice_wideband = true; }
                     }

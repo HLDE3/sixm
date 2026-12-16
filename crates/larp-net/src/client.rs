@@ -115,6 +115,8 @@ fn departure_history_is_bounded_and_per_connection() {
 /// The connection as it stands.
 #[derive(Clone, Debug, Default)]
 pub struct View {
+    /// Account name assigned by the SlopRP server, never the transport nickname.
+    pub account_name: Option<String>,
     pub things_enabled: bool,
     pub things: BTreeMap<u64,crate::proto::SmallThing>,
     /// What the connection is doing, in words.
@@ -957,6 +959,7 @@ async fn run(
     let (id, players, shove) = match crate::proto::read_msg_within::<ServerMsg>(&mut recv, crate::proto::MAX_WELCOME).await? {
         Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks, mod_v1, things, same_build }) => {
             let mut v = lock(&view);
+            v.account_name = None;
             v.record_world(world, Instant::now());
             v.same_build = same_build;
             v.things_enabled = offer_things && things == Some(true);
@@ -1087,6 +1090,7 @@ async fn run(
                         // timed out keeps their id with no `Left`, and counts
                         // from zero again: what we kept would refuse it all.
                         let mut v = lock(&view);
+                        if v.id == Some(player.id) { v.account_name = Some(player.name); continue; }
                         v.clear_peer_samples(player.id);
                         v.players.insert(player.id, player.clone());
                     }

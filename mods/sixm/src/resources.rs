@@ -1645,7 +1645,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
         rt.finish_change(|rt, name| rt.stop(m, name));
         {
             let mut s = rt.shared.borrow_mut();
-            s.me = view.as_ref().and_then(|v| v.id).map(|id| (id, crate::net::name(m)));
+            s.me = view.as_ref().and_then(|v| v.id.map(|id| (id, v.account_name.clone().unwrap_or_else(|| format!("pending_{id}")))));
             crate::script_map::refresh(client.and(view.as_ref()).filter(|v| v.id.is_some()));
             s.view = view;
         }

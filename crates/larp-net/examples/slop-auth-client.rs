@@ -25,6 +25,8 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
             let value=match event {
                 Event::Connected{id,players}=>json!({"kind":"connected","id":id,"players":players}),
                 Event::Script{name,args}=>json!({"kind":"event","name":name,"args":args}),
+                Event::Joined(player)=>json!({"kind":"joined","id":player.id,"name":player.name}),
+                Event::Left(id)=>json!({"kind":"left","id":id}),
                 Event::Notice(text)=>json!({"kind":"notice","text":text}),
                 Event::Refused(text)|Event::Disconnected(text)=>json!({"kind":"disconnected","text":text}),
                 _=>continue,
