@@ -448,7 +448,18 @@ struct Running {
     has_client: bool,
 }
 
+fn slop_auth_lease_valid(running: bool, until: Option<Instant>) -> bool {
+    running && until.is_some_and(|until| until > Instant::now())
+}
+#[test]
+fn slop_auth_closes_on_expiry_or_missing_resource() {
+    assert!(!slop_auth_lease_valid(true, None));
+    assert!(!slop_auth_lease_valid(true, Some(Instant::now() - Duration::from_secs(1))));
+    assert!(!slop_auth_lease_valid(false, Some(Instant::now() + Duration::from_secs(8))));
+    assert!(slop_auth_lease_valid(true, Some(Instant::now() + Duration::from_secs(8))));
+}
 struct Host {
+    auth_leases: std::rc::Rc<std::cell::RefCell<BTreeMap<u32, Instant>>>,
     db: crate::database::Engine,
     session: std::rc::Rc<std::cell::Cell<Option<(Option<u64>, Instant)>>>,
     handle: Handle,
@@ -742,6 +753,7 @@ impl Host {
             later: Default::default(),
             commands: Default::default(),
             refusal_log: Default::default(),
+            auth_leases: Default::default(),
         }
     }
 
@@ -820,6 +832,7 @@ impl Host {
     fn take(&mut self, i: In) {
         match i {
             In::Joined(p) => {
+                self.auth_leases.borrow_mut().remove(&p.id);
                 let player = player_json(&p, None, self.handle.zone(p.id), self.handle.fluxer(p.id), None);
                 self.fire_all("player_joined", &[player]);
             }
@@ -833,6 +846,7 @@ impl Host {
                 self.db.settle(done);
             }
             In::Left(p) => {
+                self.auth_leases.borrow_mut().remove(&p.id);
                 let player = player_json(&p, None, self.handle.zone(p.id), None, None);
                 self.fire_all("player_left", &[player]);
                 let _ = self.unknown_events.remove(&p.id);
@@ -850,9 +864,11 @@ impl Host {
                 self.fire_all("player_respawned", &[p]);
             }
             In::Event { from, name, args, .. } => {
+                let pending = !self.auth_admitted(from);
+                if pending && name != "slop:auth:ready" && name != "slop:auth:submit" { return; }
                 let mut heard = false;
                 for (rname, r) in &self.running {
-                    if r.vm.listens(&name) {
+                    if (!pending || rname == "slop-core") && r.vm.listens(&name) {
                         heard = true;
                         for e in r.vm.fire_net(&name, Some(from), &args) {
                             (self.log)(format!("[{rname}] error: {e}"));
@@ -928,6 +944,7 @@ impl Host {
 
     /// Whether every running resource lets `from`'s impact go on.
     fn impact(&self, from: u32, impact: &Impact) -> bool {
+        if !self.auth_admitted(from) { return false; }
         if !self.running.values().any(|r| r.vm.handles("impact")) {
             return true;
         }
@@ -989,6 +1006,7 @@ impl Host {
 
     /// Runs command line `line` for `source` (0: the console).
     fn command(&self, source: u32, line: &str) -> Result<(), String> {
+        if source != 0 && !self.auth_admitted(source) { return Err("SlopRP: sign in first".into()); }
         let line = line.trim().trim_start_matches('/');
         let mut words = line.split_whitespace();
         let Some(name) = words.next() else { return Ok(()) };
@@ -1075,6 +1093,7 @@ impl Host {
     }
 
     fn stop(&mut self, name: &str) -> String {
+        if name == "slop-core" { self.auth_leases.borrow_mut().clear(); }
         match self.running.remove(name) {
             Some(r) => {
                 if name == VOICE_RESOURCE { self.handle.set_voice_policy(None); }
@@ -1095,6 +1114,7 @@ impl Host {
 
     /// Loads resource `name` (again, if running).
     fn start(&mut self, name: &str) -> String {
+        if name == "slop-core" { self.auth_leases.borrow_mut().clear(); }
         if !good_name(name) {
             return format!("`{name}` is no resource name (letters, digits, - and _)");
         }
@@ -1211,7 +1231,21 @@ impl Host {
     }
 
     /// The server's functions for a resource's scripts.
+    fn auth_admitted(&self, id: u32) -> bool {
+        slop_auth_lease_valid(self.running.contains_key("slop-core"), self.auth_leases.borrow().get(&id).copied())
+    }
+
     fn api(&self, vm: &Vm, instance: Arc<()>) -> Result<(), String> {
+        if vm.name() == "slop-core" {
+            let leases = self.auth_leases.clone();
+            vm.function("auth", "admit", move |_, (id, seconds): (u32, u32)| {
+                if seconds > 10 { return Err(mlua::Error::runtime("lease exceeds 10 seconds")); }
+                let mut leases = leases.borrow_mut();
+                if seconds == 0 { leases.remove(&id); }
+                else { leases.insert(id, Instant::now() + Duration::from_secs(seconds as u64)); }
+                Ok(())
+            })?;
+        }
         if vm.name() == VOICE_RESOURCE {
             let h = self.handle.clone();
             vm.function("voice", "set_mode", move |_, (id, mode): (u32, u8)| {
@@ -1566,4 +1600,92 @@ pub(crate) fn database_fixture(dir: &Path) -> Result<Vec<String>, String> {
     let (manifest, fx) = fivem::load(dir, "fxmanifest.lua")?;
     assert!(fx.notes.is_empty(), "{:?}", fx.notes);
     Ok(manifest.server_scripts)
+}
+
+#[cfg(test)]
+mod slop_auth_tests {
+    use super::*;
+    use larp_net::{Client, Event, Identity};
+
+    fn events(client: &Client, milliseconds: u64) -> Vec<Event> {
+        let until = Instant::now() + Duration::from_millis(milliseconds);
+        let mut out = Vec::new();
+        while Instant::now() < until {
+            out.extend(client.events());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        out
+    }
+    fn heard(events: &[Event], expected: &str) -> bool {
+        events.iter().any(|e| matches!(e, Event::Script { name, .. } if name == expected))
+    }
+    #[test]
+    fn slop_auth_real_quic_commands_events_expiry_and_resource_stop() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(larp_net::server::start(
+            larp_net::server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() }, |_| {}
+        )).unwrap();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("slop-auth-quic-{}-{nonce}", std::process::id()));
+        for name in ["slop-core", "game-fixture"] {
+            std::fs::create_dir_all(directory.join(name)).unwrap();
+            std::fs::write(directory.join(name).join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+        }
+        std::fs::write(directory.join("slop-core/server.luau"), r#"
+            register_command("fixtureadmit", function(source,args)
+                if source == 0 then auth.admit(tonumber(args[1]),tonumber(args[2])) end
+            end)
+            net.on("slop:auth:ready",function(source) net.emit(source,"fixture:auth-ready") end)
+        "#).unwrap();
+        std::fs::write(directory.join("game-fixture/server.luau"), r#"
+            register_command("fixtureplay",function(source) net.emit(source,"fixture:command") end)
+            net.on("fixture:play",function(source) net.emit(source,"fixture:event") end)
+            net.on("slop:auth:ready",function(source) net.emit(source,"fixture:spoof-ready") end)
+        "#).unwrap();
+        let resources = Resources::start(&server, directory.clone(), Admins::default(), |_| {});
+        let client = Client::connect(&server.addr.to_string(), "SlopAuthFixture", Identity::generate().unwrap()).unwrap();
+        events(&client, 350);
+        let id = client.view().id.unwrap();
+        let identity = Identity::generate().unwrap();
+        let peer = Client::connect(&server.addr.to_string(), "SlopAuthOther", Identity::from_pkcs8(identity.pkcs8()).unwrap()).unwrap();
+        events(&peer, 250);events(&client,100);
+        let peer_id=peer.view().id.unwrap();
+        assert!(!client.view().players.contains_key(&peer_id));
+        client.emit("slop:auth:ready", Vec::new());
+        client.emit("fixture:play", Vec::new());
+        client.command("fixtureplay");
+        client.command(&format!("fixtureadmit {id} 8"));
+        let first = events(&client, 250);
+        assert!(heard(&first,"fixture:auth-ready"));
+        assert!(!heard(&first,"fixture:spoof-ready"));
+        assert!(!heard(&first,"fixture:event"));
+        assert!(!heard(&first,"fixture:command"));
+        resources.console(&format!("fixtureadmit {id} 1"));
+        client.emit("fixture:play",Vec::new()); client.command("fixtureplay");
+        let admitted = events(&client,200);
+        assert!(heard(&admitted,"fixture:event")); assert!(heard(&admitted,"fixture:command"));
+        // A live replacement with the same SixM key must lose the old native admission.
+        resources.console(&format!("fixtureadmit {peer_id} 8"));
+        peer.command("fixtureplay");assert!(heard(&events(&peer,100),"fixture:command"));
+        let replacement = Client::connect(&server.addr.to_string(), "SlopAuthOther", identity).unwrap();
+        events(&replacement, 200);
+        assert_eq!(Some(peer_id),replacement.view().id);
+        replacement.command("fixtureplay");assert!(!heard(&events(&replacement,100),"fixture:command"));
+        std::thread::sleep(Duration::from_millis(1100));
+        client.emit("fixture:play",Vec::new());client.command("fixtureplay");
+        let expired=events(&client,200);
+        assert!(!heard(&expired,"fixture:event"));assert!(!heard(&expired,"fixture:command"));
+        resources.console(&format!("fixtureadmit {id} 8"));
+        assert!(resources.console("stop slop-core").contains("stopped"));
+        client.emit("fixture:play",Vec::new());client.command("fixtureplay");
+        let stopped=events(&client,200);
+        assert!(!heard(&stopped,"fixture:event"));assert!(!heard(&stopped,"fixture:command"));
+        drop(client);drop(peer);drop(replacement);drop(resources);drop(server);
+        // A tiny private fixture remains under TEMP if Windows still holds the SQLite worker.
+        if let (Ok(real),Ok(temp))=(directory.canonicalize(),std::env::temp_dir().canonicalize()) {
+            if real.parent()==Some(temp.as_path()) && real.file_name().unwrap().to_string_lossy().starts_with("slop-auth-quic-") {
+                let _ = std::fs::remove_dir_all(real);
+            }
+        }
+    }
 }

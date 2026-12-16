@@ -180,8 +180,104 @@ enum MenuAsk {
     Close,
 }
 
+// SlopRP: an airborne quarantine needs a direct move, not SixM's ground-to-ground /tp.
+#[derive(Default)]
+struct SlopAuthLanding {
+    stage: u8, // 0 idle, 1 held, 2 probing, 3 settling, 4 ready, 5 failed (still held)
+    target: Option<Vector3>,
+    origin: Option<Vector3>,
+    ped: Option<larp_mod_api::Guid>,
+    since: Option<std::time::Instant>,
+    stable: Option<(f32, std::time::Instant)>,
+}
+impl SlopAuthLanding {
+    fn request(&mut self, at: Vector3, spawn: bool) {
+        self.target = Some(at);
+        self.stage = if spawn { 2 } else { 1 };
+        self.since = Some(std::time::Instant::now());
+        self.stable = None;
+    }
+    fn freeze(m: &Mod, ped: larp_mod_api::Guid, on: bool) -> bool {
+        let _ = m.call(larp_mod_api::natives::FREEZE_ENTITY_POSITION,
+            &larp_mod_api::Args::new().guid(ped).bool(on));
+        larp_mod_api::script::entity::is_entity_frozen(m, ped) == Some(on)
+    }
+    fn release(&mut self, m: &Mod) {
+        if let Some(ped) = self.ped.take() {
+            if game::player_ped(m) == Some(ped) {
+                if let Some(at) = self.origin.take() { let _ = game::teleport(m, ped, at); }
+                Self::freeze(m, ped, false);
+            }
+        }
+        *self = Self::default();
+    }
+    fn tick(&mut self, m: &Mod) {
+        use larp_mod_api::{Args, natives as n, script::entity};
+        if self.stage == 0 || self.stage == 4 { return; }
+        let Some(ped) = game::player_ped(m) else { return };
+        if game::in_any_vehicle(m, ped) != Some(false) { let _ = crate::world::stop(m, ped); return; }
+        if self.ped != Some(ped) {
+            if let Some(old) = self.ped { Self::freeze(m, old, false); }
+            self.ped = Some(ped);
+        }
+        // Read only before the first quarantine move; never use the airborne point as rollback.
+        if self.origin.is_none() { self.origin = game::coords(m, ped); }
+        if self.origin.is_none() { return; }
+        if !Self::freeze(m, ped, true) { self.stage = 5; return; }
+        let Some(mut at) = self.target else { return };
+        let elapsed = self.since.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+        if (self.stage == 2 || self.stage == 3) && elapsed.as_secs() > 55 { self.stage = 5; }
+        if self.stage == 2 {
+            let probe = Vector3::new(at.x, at.y, at.z + 80.0);
+            let mut z = [f32::NAN; 8];
+            let mut normal = [0.0f32; 8];
+            let found = m.call(n::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD,
+                &Args::new().vector(probe).ptr(z.as_mut_ptr()).ptr(normal.as_mut_ptr())).is_some_and(|r| r.bool());
+            let valid = found && slop_auth_ground(at.z, z[0]);
+            if valid {
+                match self.stable {
+                    Some((before, since)) if (before - z[0]).abs() < 0.2 && since.elapsed().as_millis() >= 500 => {
+                        at.z = z[0] + 1.0;
+                        self.target = Some(at);
+                        self.stage = 3;
+                        self.since = Some(std::time::Instant::now());
+                    }
+                    Some((before, _)) if (before - z[0]).abs() < 0.2 => {}
+                    _ => self.stable = Some((z[0], std::time::Instant::now())),
+                }
+            } else { self.stable = None; }
+            if self.stage == 2 { at = probe; }
+        }
+        let _ = m.call(n::REQUEST_COLLISION_AT_COORD, &Args::new().vector(at));
+        let _ = crate::world::set_velocity(m, ped, Vector3::default());
+        if !game::coords(m, ped).is_some_and(|p| p.distance(at) < 0.25) {
+            let _ = crate::world::set_coords_no_offset(m, ped, at);
+        }
+        if self.stage == 3 && self.since.is_some_and(|t| t.elapsed().as_secs_f32() >= 1.0)
+            && entity::has_collision_loaded_around_entity(m, ped) == Some(true)
+            && game::coords(m, ped).is_some_and(|p| p.distance(at) <= 0.75) {
+            let height = m.call(n::GET_ENTITY_HEIGHT_ABOVE_GROUND, &Args::new().guid(ped).bool(false)).map(|r| r.float());
+            if height.is_some_and(|h| (0.0..=2.0).contains(&h)) && Self::freeze(m, ped, false) {
+                self.stage = 4;
+                self.origin = None;
+            }
+        }
+    }
+}
+
+fn slop_auth_ground(expected: f32, ground: f32) -> bool {
+    ground.is_finite() && ground >= -1.5 && (ground - expected).abs() <= 50.0
+}
+#[test]
+fn slop_auth_requires_finite_nearby_ground_above_deep_water() {
+    assert!(slop_auth_ground(18.57, 17.57));
+    for z in [f32::NAN, f32::INFINITY, -20.0, 900.0] { assert!(!slop_auth_ground(18.57, z)); }
+}
+
+
 #[derive(Default)]
 struct Shared {
+    slop_auth: SlopAuthLanding,
     menu: MenuPages,
     /// This tick's typed text, for the resource that wants text.
     typed: String,
@@ -1667,6 +1763,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
         if let Some(on) = shared.god.take() {
             rt.god.want(on);
         }
+        shared.slop_auth.tick(m);
         drop(shared);
         rt.god.tick(m);
         // The keys changed hands: the left shows the panel of the one on top.
@@ -2229,6 +2326,7 @@ impl Runtime {
         s.map_marks.remove(name);
         // So do the people it placed: those that have stood their time at
         // once, the rest as they come.
+        if name == "slop-core" { s.slop_auth.release(m); }
         s.release_peds(name);
         self.placed_peds.clear_owner(m, name);
 
@@ -3314,6 +3412,22 @@ impl Runtime {
             }
             Value::Nil.into_lua_multi(lua)
         })?;
+
+        if b.name == "slop-core" {
+            for (name, spawn) in [("auth_hold", false), ("auth_spawn", true)] {
+                let shared = self.shared.clone();
+                vm.function("teleport", name, move |_, (x,y,z): (f32,f32,f32)| {
+                    if ![x,y,z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0) { return Err(mlua::Error::runtime("not a place")); }
+                    shared.borrow_mut().slop_auth.request(Vector3::new(x,y,z), spawn);
+                    Ok(())
+                })?;
+            }
+            let shared = self.shared.clone();
+            vm.function("teleport", "auth_status", move |_, ()| Ok(shared.borrow().slop_auth.stage))?;
+            let shared = self.shared.clone();
+            let mm = m.clone();
+            vm.function("teleport", "auth_release", move |_, ()| { shared.borrow_mut().slop_auth.release(&mm); Ok(()) })?;
+        }
         // Going to a place (`crate::tp`, in stages when it is far).
         let from = b.name.clone();
         vm.function("teleport", "to", move |_, (x, y, z, ground): (f32, f32, f32, Option<bool>)| {
