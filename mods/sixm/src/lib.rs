@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use larp_mod_api::{Guid, Mod, Vector3, game};
 
 mod anim;
+mod auth_session;
 mod car_lights;
 mod entry_hook;
 mod game_home;
