@@ -99,7 +99,7 @@ impl Host {
             return;
         }
         self.places.last = Some(Instant::now());
-        let peers = self.handle.map_viewers();
+        let peers: Vec<_> = self.handle.map_viewers().into_iter().filter(|p| self.handle.slop_auth_admitted(p.id)).collect();
         let (next, mut failed) = gather(&self.world, &peers);
         let old = self.world.swap(next.clone());
         // Dispatch after commit, in exit-before-enter order. No registry or
@@ -127,7 +127,7 @@ impl Host {
             let Some(r) = self.running.values().find(|r| r.lease.0.generation == g) else {
                 continue;
             };
-            let same = self.handle.map_viewer(k.id).is_some_and(|p| k.current(p));
+            let same = self.handle.slop_auth_admitted(k.id) && self.handle.map_viewer(k.id).is_some_and(|p| k.current(p));
             let mut args = vec![serde_json::json!(k.handle), serde_json::json!(k.id)];
             if kind == "enter" {
                 if !same || !r.lease.0.get(&k.handle).is_ok_and(|v| v.rev == k.rev) {

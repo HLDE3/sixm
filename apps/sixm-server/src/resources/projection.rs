@@ -35,7 +35,7 @@ impl Projection {
             return;
         }
         self.last = Some(Instant::now());
-        let peers = h.map_viewers();
+        let peers: Vec<_> = h.map_viewers().into_iter().filter(|p| h.slop_auth_admitted(p.id)).collect();
         w.retain(|s| !matches!(s, Scope::Private { .. }) || peers.iter().any(|p| s.visible(*p)));
         self.sent
             .retain(|k, _| peers.iter().any(|p| *k == (p.id, p.session, p.view)));
