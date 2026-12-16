@@ -70,4 +70,24 @@ mod tests {
         let mut altered = sealed; let last = altered.len()-1; altered[last] ^= 1;
         assert!(protect(&altered, b"server-a", false).is_err());
     }
+    #[test]
+    fn slop_auth_dpapi_survives_vm_restart_rotates_and_clears() {
+        use sixm_script::{Vm, Limits};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server-a/session.dpapi");
+        let first = Vm::new("slop-core", Limits::CLIENT, |_| {}).unwrap();
+        register(&first, path.clone()).unwrap();
+        assert_eq!(first.eval("return auth_session.get()").unwrap(), serde_json::Value::Null);
+        first.eval("auth_session.set(string.rep('ab', 32))").unwrap();
+        assert!(!std::fs::read(&path).unwrap().windows(64).any(|s| s == "ab".repeat(32).as_bytes()));
+        drop(first);
+        let second = Vm::new("slop-core", Limits::CLIENT, |_| {}).unwrap();
+        register(&second, path.clone()).unwrap();
+        assert_eq!(second.eval("return auth_session.get()").unwrap(), serde_json::json!("ab".repeat(32)));
+        second.eval("auth_session.set(string.rep('cd', 32))").unwrap();
+        assert_eq!(second.eval("return auth_session.get()").unwrap(), serde_json::json!("cd".repeat(32)));
+        assert!(second.eval("auth_session.set('password')").is_err());
+        second.eval("auth_session.clear()").unwrap();
+        assert!(!path.exists());
+    }
 }
