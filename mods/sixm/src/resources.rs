@@ -3240,7 +3240,7 @@ impl Runtime {
         })?;
         let mm = m.clone();
         vm.function("ui", "notify", move |_, (text, ms): (String, Option<u32>)| {
-            crate::ui::notify(&mm, &text.chars().take(300).collect::<String>(), ms.unwrap_or(4000).clamp(500, 15_000));
+            crate::ui::notify_resource(&mm, &text.chars().take(300).collect::<String>(), ms.unwrap_or(4000).clamp(500, 15_000));
             Ok(())
         })?;
 

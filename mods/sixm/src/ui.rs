@@ -116,6 +116,9 @@ pub(crate) fn runner_toggle_down() -> bool {
 
 /// Hooks the game's frames, unless `no-egui.txt` says not to.
 pub fn start(m: &Mod) {
+    if !crate::presentation::notifications() {
+        clear_host_note_soon(m);
+    }
     let dir = m.data_dir();
     if dir.join("no-egui.txt").exists() {
         return m.log("ui: no-egui.txt: the browser is the one shown before");
@@ -142,7 +145,7 @@ pub fn start(m: &Mod) {
                 drew: false,
                 shown: false,
                 notice: None,
-                greeted: false,
+                greeted: !crate::presentation::notifications(),
                 toasts: Vec::new(),
                 plates: Vec::new(),
                 plates_at: None,
@@ -315,6 +318,15 @@ fn clear_host_banner(m: &Mod) {
 /// Tells the player something for `ms` milliseconds: a card drawn with
 /// egui, or the runner's text where egui does not draw.
 pub fn notify(m: &Mod, text: &str, ms: u32) {
+    if !crate::presentation::notifications() {
+        m.log(text);
+        return crate::console::line(m, text, larp_mod_api::Tone::Text);
+    }
+    notify_resource(m, text, ms);
+}
+
+/// Resource notices stay available when only platform notices are disabled.
+pub fn notify_resource(m: &Mod, text: &str, ms: u32) {
     if !usable(m) {
         return m.notify(text, ms);
     }

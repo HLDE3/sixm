@@ -65,6 +65,7 @@ mod focus_release;
 mod launch;
 mod control_actions;
 mod menu;
+mod presentation;
 mod modeswitch;
 mod net;
 mod arrival;
@@ -739,6 +740,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             _ => Err("discord on|off".into()),
         },
         "bind" => keys::command(m, w.next(), w.next()),
+        "rebinds" | "settings" if !presentation::menu() => Ok(menu::command(m, Some("open"))),
         "rebinds" | "settings" => {menu::open_rebinds(m,line.split_whitespace().next()==Some("rebinds"));Ok("SixM settings opened.".into())},
         "ride" => ride::get_in(m),
         "report" => net::report_now(m),
