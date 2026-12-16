@@ -340,6 +340,9 @@ fn join_failed(m: &Mod, server: &Listed, why: &str) {
 const NO_ANSWER: &str = "no answer in 15 s. Your network or firewall may block UDP, or the server is down.";
 
 pub fn join_from_console(m: &Mod, server: &Listed) -> Option<String> {
+    if !crate::presentation::menu() {
+        return Some("Built-in menu disabled; use connect with the server address.".into());
+    }
     if !named_join(server) {
         return None;
     }
@@ -357,6 +360,9 @@ pub fn join_from_console(m: &Mod, server: &Listed) -> Option<String> {
 /// `menu [open|close|enter|switch]` (`enter`: as Enter in the browser;
 /// `switch`: as the key that confirms a change of mode).
 pub fn command(m: &Mod, arg: Option<&str>) -> String {
+    if !crate::presentation::menu() {
+        return "Built-in menu disabled by SIXM_BUILTIN_MENU=0; use the console to connect.".into();
+    }
     let open = match arg {
         Some("enter") => {
             let servers = sorted(browse::now().0, story::active(m));
@@ -398,6 +404,9 @@ pub fn command(m: &Mod, arg: Option<&str>) -> String {
 
 /// Explicit name resets work even after the startup menu has been offered.
 pub(crate) fn open_character_setup(m: &Mod) {
+    if !crate::presentation::menu() {
+        return;
+    }
     set_open(m, true);
     with(State::clear_for_name_setup);
 }
@@ -429,11 +438,15 @@ pub fn choosing_keys() -> bool {
 }
 
 pub fn open_rebinds(m:&Mod, controls:bool) {
+    if !crate::presentation::menu() {
+        return;
+    }
     set_open(m,true);
     with(|s| {s.rebinds=true;s.settings_controls=controls;s.setup=None;s.classic=false;});
 }
 
 fn set_open(m: &Mod, open: bool) {
+    let open = open && crate::presentation::menu();
     let dropped = with(|s| {
         if open && !s.open {
             s.classic = false;
@@ -840,6 +853,9 @@ fn launch_row(servers: &[Listed], choice: &crate::launch::Choice) -> Option<usiz
 }
 
 pub fn tick(m: &Mod) {
+    if !crate::presentation::menu() {
+        return;
+    }
     // Start the hidden helper while the game is loading, not on F8. It has
     // no focus or visible pane until a directory snapshot is ready to show.
     if m.seconds() >= 0.8 && !with(|s| std::mem::replace(&mut s.prewarm_checked, true)) {
