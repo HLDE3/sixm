@@ -2473,7 +2473,8 @@ impl Runtime {
             if name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER) {
                 return Err("Reserved SixM system UI resource name".into());
             }
-            if let Some((page, assets)) = sixm_script::nui::unpack(&b.files, &b.scripts)? {
+            if crate::presentation::resource_page_enabled(&name)
+                && let Some((page, assets)) = sixm_script::nui::unpack(&b.files, &b.scripts)? {
                 crate::nui::configure_from(&m.data_dir());
                 // Loaded into the shared browser view when first used.
                 if let Err(e) = crate::nui::register(&name, &page, assets) {
@@ -4287,7 +4288,10 @@ mod input_tests {
         assert_eq!(std::env::var("SIXM_STOCK_MENUS").as_deref(), Ok("0"));
         let m = larp_mod_api::Mod::new(&bare_host::API, "presentation-test").unwrap();
         let mut rt = Runtime::default();
-        for name in ["peds", "roster", "race", "voice", "weapons", "moderation", "car-tools", "god", "waypoint", "chat", "slop-core"] {
+        rt.server = Some("a".repeat(64));
+        assert!(!crate::presentation::resource_page_enabled("voice"));
+        assert!(crate::presentation::resource_page_enabled("chat"));
+        for name in ["peds", "roster", "race", "weapons", "moderation", "car-tools", "god", "waypoint", "chat", "slop-core"] {
             rt.start(&m, larp_net::Bundle::new(
                 name,
                 vec!["main.luau".into()],

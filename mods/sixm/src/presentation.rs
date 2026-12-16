@@ -21,22 +21,30 @@ pub fn notifications() -> bool {
 /// Optional stock tools are left on disk and on the server. Their client
 /// scripts/pages are not started, so hidden menus cannot capture input.
 pub fn resource_enabled(name: &str) -> bool {
+    stock_menus() || !stock_menu_resource(name)
+}
+
+fn stock_menus() -> bool {
     static STOCK_MENUS: LazyLock<bool> =
         LazyLock::new(|| enabled(std::env::var("SIXM_STOCK_MENUS").ok().as_deref()));
-    *STOCK_MENUS || !stock_menu_resource(name)
+    *STOCK_MENUS
+}
+
+pub fn resource_page_enabled(name: &str) -> bool {
+    stock_menus() || name != "voice"
 }
 
 fn stock_menu_resource(name: &str) -> bool {
-    matches!(name, "peds" | "roster" | "race" | "voice" | "weapons"
+    matches!(name, "peds" | "roster" | "race" | "weapons"
         | "moderation" | "car-tools" | "god" | "waypoint")
 }
 
 #[test]
 fn stock_menu_filter_keeps_chat_auth_and_gameplay_resources() {
-    for name in ["chat", "slop-core", "save", "traffic", "playerblips", "custom-menu"] {
+    for name in ["chat", "slop-core", "voice", "save", "traffic", "playerblips", "custom-menu"] {
         assert!(!stock_menu_resource(name), "{name} must remain available");
     }
-    for name in ["peds", "roster", "race", "voice", "weapons", "moderation", "car-tools", "god", "waypoint"] {
+    for name in ["peds", "roster", "race", "weapons", "moderation", "car-tools", "god", "waypoint"] {
         assert!(stock_menu_resource(name), "{name} supplies stock menu tools");
     }
 }

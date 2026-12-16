@@ -8,9 +8,10 @@ This modified client adds three process environment settings, read once per DLL 
 - `SIXM_NOTIFICATIONS=0` hides the loaded greeting and platform toast cards.
   Platform notices still go to the log and F9 console.
 - `SIXM_STOCK_MENUS=0` skips the client scripts and pages of optional stock
-  tools: `peds`, `roster`, `race`, `voice`, `weapons`, `moderation`, `car-tools`,
+  tools: `peds`, `roster`, `race`, `weapons`, `moderation`, `car-tools`,
   `god` and `waypoint`. Their client actions are disabled together with the UI;
-  files and server scripts remain intact. Native proximity voice is separate.
+  files and server scripts remain intact. The voice resource still runs, but
+  its optional NUI page is not mounted; native proximity voice remains available.
   `chat`, `slop-core`, persistence, traffic and custom resources still start.
 
 Unset variables or any value other than `0` retain the original behavior. Set
