@@ -9,7 +9,24 @@ const SLOT: usize = 0x61bae88;
 const UPDATE: usize = 0x2322ea0;
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static PATCHED: AtomicUsize = AtomicUsize::new(0);
-static SAMPLE: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+static SAMPLE: Mutex<Option<(Instant, usize, usize)>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct Query {
+    at: Instant,
+    component: usize,
+    viewport: usize,
+    job: usize,
+    screen: [f32; 2],
+    stamp: Option<u32>,
+}
+static QUERY: Mutex<Option<Query>> = Mutex::new(None);
+#[repr(C, align(16))]
+struct Screen([f32; 4]);
+
+fn screen(at: usize) -> Option<[f32; 2]> {
+    let b = bytes::<8>(at)?;
+    Some(std::array::from_fn(|i| f32::from_le_bytes(b[i*4..i*4+4].try_into().unwrap())))
+}
 
 fn bytes<const N: usize>(at: usize) -> Option<[u8; N]> {
     let mut b = [0; N];
@@ -42,7 +59,23 @@ unsafe extern "system" fn observe(component: usize) {
     let update: unsafe extern "system" fn(usize) = unsafe { std::mem::transmute(original) };
     unsafe { update(component); }
     let viewport = ptr(component + 0x30).and_then(|owner| ptr(owner + 0x10));
-    if let Ok(mut sample) = SAMPLE.try_lock() { *sample = viewport.map(|p| (Instant::now(), p)); }
+    if let Ok(mut sample) = SAMPLE.try_lock() { *sample = viewport.map(|p| (Instant::now(), component, p)); }
+    // Queue the query on the title's map-update thread, rather than writing
+    // cursor-query state from a Luau callback. Never set route/marker flags.
+    if let Ok(mut pending) = QUERY.try_lock() {
+        if let Some(q) = pending.as_mut().filter(|q| q.stamp.is_none() && q.component == component) {
+            if q.at.elapsed() > Duration::from_secs(3) || viewport != Some(q.viewport)
+                || ptr(q.viewport + 0x1c0) != Some(q.job)
+                || bytes::<1>(component + 0xb0) != Some([0]) { *pending = None; return; }
+            let Some(base) = crate::pool::title() else { return };
+            let xy = Screen([q.screen[0], q.screen[1], 0., 0.]);
+            // SAFETY: this exact title function is signature checked at install;
+            // it accepts the live viewport query and an aligned screen vector.
+            let request: unsafe extern "system" fn(usize, *const Screen) = unsafe { std::mem::transmute(base + 0x2a7dbd0) };
+            unsafe { request(q.job, &xy); }
+            q.stamp = bytes::<4>(q.job + 0x19a04).map(u32::from_le_bytes);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -73,6 +106,11 @@ pub(crate) fn install() {
                 (0x2a7dc70, &[0x48,0x83,0xc1,0x10,0xe9,7,0,0,0]),
                 (0x2a7dc80, &[0x8a,0x81,0xf0,0x99,1,0,0x3c,1,0x75,0x0c]),
                 (0x2a7dc8a, &[0xc5,0xf8,0x28,0x81,0x10,0x9a,1,0]),
+                (0x232415d, &[0xc5,0xfb,0x10,0xb1,0x40,1,0,0]),
+                (0x2324198, &[0xe8,0xf3,0x66,0xfb,0xff]),
+                (0x2a7dbd0, &[0x48,0x83,0xec,0x38,0xc5,0xf8,0x28,2]),
+                (0x2a7dbf6, &[0xc6,0x81,0xf0,0x99,1,0,0]),
+                (0x2a7dc0d, &[0xc5,0xfb,0x10,2,0xc5,0xfb,0x11,0x81,0xfc,0x99,1,0]),
             ];
             if !guards.iter().all(|(rva, want)| {
                 let mut got = [0; 16];
@@ -86,18 +124,39 @@ pub(crate) fn install() {
     }
 }
 
-pub(crate) fn coords() -> Result<Vector3, &'static str> {
+pub(crate) fn request() -> Result<(), &'static str> {
     if !crate::map_visibility::map_open() { return Err("map_closed"); }
     if PATCHED.load(Ordering::Acquire) == 0 { return Err("unsupported_build"); }
-    let (at, viewport) = (*SAMPLE.try_lock().map_err(|_| "busy")?).ok_or("no_map_update")?;
+    let (at, component, viewport) = (*SAMPLE.try_lock().map_err(|_| "busy")?).ok_or("no_map_update")?;
     if at.elapsed() > Duration::from_millis(250) { return Err("stale_map_update"); }
+    if bytes::<1>(component + 0xb0) != Some([0]) { return Err("map_action_busy"); }
     let job = ptr(viewport + 0x1c0).ok_or("no_cursor_query")?;
+    let xy = screen(component + 0x140).ok_or("no_screen_cursor")?;
+    if !xy.iter().all(|v| v.is_finite() && *v >= 0. && *v <= 32768.) { return Err("invalid_screen_cursor"); }
+    *QUERY.try_lock().map_err(|_| "busy")? = Some(Query {at: Instant::now(), component, viewport, job, screen: xy, stamp: None});
+    Ok(())
+}
+
+pub(crate) fn coords() -> Result<Vector3, &'static str> {
+    if !crate::map_visibility::map_open() { return Err("map_closed"); }
+    let mut pending = QUERY.try_lock().map_err(|_| "busy")?;
+    let q = (*pending).ok_or("no_cursor_request")?;
+    if q.at.elapsed() > Duration::from_secs(3) { *pending = None; return Err("cursor_timeout"); }
+    let Some(stamp) = q.stamp else { return Err("cursor_hit_pending"); };
+    let job = q.job;
+    if ptr(q.viewport + 0x1c0) != Some(job)
+        || bytes::<4>(job + 0x19a04).map(u32::from_le_bytes) != Some(stamp)
+        || screen(job + 0x19a0c) != Some(q.screen) { *pending = None; return Err("query_changed"); }
     let status = bytes::<1>(job + 0x19a00).ok_or("invalid_cursor_query")?[0];
+    if status != 1 { return Err("cursor_hit_pending"); }
     let raw = bytes::<12>(job + 0x19a20).ok_or("invalid_cursor_position")?;
     let xyz = std::array::from_fn(|i| f32::from_le_bytes(raw[i*4..i*4+4].try_into().unwrap()));
     let result = point(status, xyz).ok_or("cursor_hit_pending");
     // A replacement query or a completed page transition invalidates this read.
-    if ptr(viewport + 0x1c0) != Some(job) || bytes::<1>(job + 0x19a00).map(|v|v[0]) != Some(status) { return Err("query_changed"); }
+    if ptr(q.viewport + 0x1c0) != Some(job) || bytes::<1>(job + 0x19a00).map(|v|v[0]) != Some(status)
+        || bytes::<4>(job + 0x19a04).map(u32::from_le_bytes) != Some(stamp)
+        || screen(job + 0x19a0c) != Some(q.screen) { return Err("query_changed"); }
+    *pending = None;
     result
 }
 

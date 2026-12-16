@@ -2820,8 +2820,14 @@ impl Runtime {
     /// The game's functions for a resource's scripts.
     fn api(&self, m: &Mod, vm: &Vm, b: &Bundle) -> Result<(), String> {
         if b.name == "slop-core" {
-            vm.function("", "map_cursor", move |lua, ()| {
+            vm.function("", "map_cursor", move |lua, request: Option<bool>| {
                 use mlua::IntoLuaMulti;
+                if request == Some(true) {
+                    return match crate::map_cursor::request() {
+                        Ok(()) => (Value::Nil, "cursor_hit_pending").into_lua_multi(lua),
+                        Err(reason) => (Value::Nil, reason).into_lua_multi(lua),
+                    };
+                }
                 match crate::map_cursor::coords() {
                     Ok(point) => (point.x, point.y, point.z).into_lua_multi(lua),
                     Err(reason) => (Value::Nil, reason).into_lua_multi(lua),
