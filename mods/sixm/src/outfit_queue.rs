@@ -41,6 +41,8 @@ pub(crate) enum Source {
     Network,
     /// A script on this game, dressing its own player.
     Script,
+    /// Local display ped leased by the character selection scene.
+    Preview,
 }
 
 /// Result of calling [`MetaPedItemQueue::enqueue`].
@@ -83,6 +85,7 @@ pub(crate) trait MetaPedOps {
     fn is_local_player(&mut self, ped: Guid) -> bool;
     /// Returns `true` if `ped` is still an active (non-retired) puppet bound to `expected_model`.
     fn is_active_puppet(&mut self, ped: Guid, expected_model: u64) -> bool;
+    fn is_preview_actor(&mut self, _ped: Guid, _model: u64) -> bool { false }
     /// Returns `true` if `ped` still exists in the world.
     fn is_ped_live(&mut self, ped: Guid) -> bool;
     /// Returns `true` if `ped` is dead or dying.
@@ -212,6 +215,10 @@ impl MetaPedItemQueue {
         self.enqueue_from(Source::Script, ped, model, item, keyed)
     }
 
+    pub(crate) fn enqueue_preview(&mut self, ped: Guid, model: u64, item: u32, keyed: Option<(u32,u32)>) -> EnqueueResult {
+        self.enqueue_from(Source::Preview, ped, model, item, keyed)
+    }
+
     fn enqueue_from(
         &mut self,
         source: Source,
@@ -331,6 +338,12 @@ impl MetaPedItemQueue {
                 return step(ApplyOutcome::LocalPlayerBlocked);
             }
             Source::Network => {}
+            Source::Preview => {
+                if local || !ops.is_preview_actor(item.ped, item.model) || ops.ped_model(item.ped) != Some(item.model) {
+                    self.cancel_ped(item.ped);
+                    return step(ApplyOutcome::IdentityMismatch);
+                }
+            }
             Source::Script => {
                 // Still the player's ped, the same model, alive, and no model
                 // change under way: otherwise what is left is dropped.

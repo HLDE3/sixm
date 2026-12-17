@@ -1846,7 +1846,9 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
         }
         {
             let mut s = rt.shared.borrow_mut();
-            s.selection_actors = rt.placed_peds.standing("slop-core");
+            let actors = rt.placed_peds.standing("slop-core");
+            s.character_selection.update_actors(&actors);
+            s.selection_actors = actors;
             if let Some(car) = s.race_seat.take() {
                 // Out of the race (left, finished): a move to its grid not
                 // yet started never comes.
@@ -3537,6 +3539,37 @@ impl Runtime {
                 let rect = info.and_then(|(model, ped)| crate::character_selection::projected_actor(&mm, model, ped));
                 Ok(rect.map_or((None, None, None, None, None, None), |[x, y, w, h, tx, ty]|
                     (Some(x), Some(y), Some(w), Some(h), Some(tx), Some(ty))))
+            })?;
+            let shared = self.shared.clone();
+            vm.function("selection", "presets", move |lua, index: usize| {
+                let info = index.checked_sub(1).and_then(|i| shared.borrow().selection_actors.get(i).copied().flatten());
+                let keys = info.and_then(|(model, _)| crate::outfit::model_presets(model)).unwrap_or_default();
+                lua.create_sequence_from(keys.into_iter().map(|key| format!("{key:08x}")))
+            })?;
+            let shared = self.shared.clone();
+            vm.function("selection", "wearables", move |lua, (index, items): (usize, Table)| {
+                let info = index.checked_sub(1).and_then(|i| shared.borrow().selection_actors.get(i).copied().flatten());
+                let known = lua.create_table()?;
+                if let Some((model, ped)) = info {
+                    for item in items.sequence_values::<String>().take(64) {
+                        let item = item?;
+                        if let Ok(hash) = u32::from_str_radix(&item, 16)
+                            && crate::outfit::can_preview(ped, model, hash) {
+                            known.push(item)?;
+                        }
+                    }
+                }
+                Ok(known)
+            })?;
+            let shared = self.shared.clone();
+            let mm = m.clone();
+            vm.function("selection", "dress", move |_, (index, look): (usize, Table)| {
+                let (items, variants) = look_of(&look).map_err(mlua::Error::runtime)?;
+                let outfit = if items.is_empty() && variants.is_empty() { crate::outfit::Look::default() }
+                    else { crate::outfit::Look::asked(items, variants).map_err(mlua::Error::runtime)? };
+                let mut shared = shared.borrow_mut();
+                let info = index.checked_sub(1).and_then(|i| shared.selection_actors.get(i).copied().flatten());
+                Ok(info.is_some_and(|(model, ped)| shared.character_selection.dress(&mm, model, ped, &outfit)))
             })?;
             for (name, spawn) in [("auth_hold", false), ("auth_spawn", true)] {
                 let shared = self.shared.clone();

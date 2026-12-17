@@ -1,11 +1,19 @@
-use std::time::{Duration, Instant};
+use std::{collections::HashMap, sync::Mutex, time::{Duration, Instant}};
 use larp_mod_api::{Args, Guid, Mod, Vector3, game, natives as n, script::{camera, entity}};
 use crate::sky_cam::{self, Shot};
+use crate::outfit::{self, Dressed, Look};
+
+static ACTORS: Mutex<Vec<(u64, Guid)>> = Mutex::new(Vec::new());
+
+pub(crate) fn owns_actor(ped: Guid, model: u64) -> bool {
+    ACTORS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(model, ped))
+}
 
 #[derive(Default)]
 pub(crate) struct Selection {
     camera: Option<Camera>,
     body: Option<(Guid, bool, bool)>,
+    looks: HashMap<Guid, Dressed>,
 }
 struct Camera {
     id: i32,
@@ -55,6 +63,25 @@ fn screen_rect(points: &[(f32, f32)]) -> Option<[f32; 4]> {
 }
 
 impl Selection {
+    pub(crate) fn update_actors(&mut self, actors: &[Option<(u64, Guid)>]) {
+        let next: Vec<_> = actors.iter().flatten().copied().collect();
+        {
+            let mut active = ACTORS.lock().unwrap_or_else(|e| e.into_inner());
+            if *active == next { return; }
+            *active = next;
+        }
+        self.looks.retain(|ped, _| {
+            let keep = actors.iter().flatten().any(|&(_, actor)| actor == *ped);
+            if !keep { outfit::cancel_ped(*ped); }
+            keep
+        });
+    }
+
+    pub(crate) fn dress(&mut self, m: &Mod, model: u64, ped: Guid, look: &Look) -> bool {
+        owns_actor(ped, model)
+            && outfit::dress_preview(m, self.looks.entry(ped).or_default(), ped, model, look)
+    }
+
     pub(crate) fn aim(&mut self, m: &Mod, eye: [f32; 3], at: [f32; 3]) -> bool {
         if !eye.iter().chain(&at).all(|v| v.is_finite() && v.abs() < 100_000.0) { return false; }
         let Some(target) = view_towards(eye, at) else { return false };
@@ -136,6 +163,7 @@ impl Selection {
     }
 
     pub(crate) fn stop(&mut self, m: &Mod) {
+        self.update_actors(&[]);
         if let Some(camera) = self.camera.take() {
             sky_cam::with_ready(|| {
                 let _ = camera::render_script_cams(m, false, false, 0, true, false, 0);

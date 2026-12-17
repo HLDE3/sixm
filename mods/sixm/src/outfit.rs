@@ -145,6 +145,42 @@ pub(crate) fn preset_of(ped: Guid) -> Option<Option<u32>> {
     variants::active_preset(ped)
 }
 
+/// ModelInfo and DefaultLook signatures checked against Kerosene (MIT), src/looks.cpp.
+/// Only read the indexed keys; CREATE_PED keeps its existing checked constructor.
+pub(crate) fn model_presets(model: u64) -> Option<Vec<u32>> {
+    let b = base()?;
+    const LOOKUP: usize = 0x0BF810;
+    const INDEXED_LOOK: usize = 0x05B56080;
+    if read::<[u8; 12]>(b + LOOKUP)? != [0x56,0x57,0x55,0x53,0x48,0x85,0xc9,0x74,0x4b,0x44,0x8b,0x15]
+        || read::<[u8; 18]>(b + INDEXED_LOOK)? != [0x56,0x57,0x55,0x53,0x48,0x83,0xec,0x28,0x48,0x89,0xce,0xc7,0x41,0x08,0x00,0x00,0x03,0xff] {
+        return None;
+    }
+    let mut keys = Vec::new();
+    // SAFETY: pinned title functions with the checked signatures above. The
+    // native lock holds the model lookup and indexed look reads together.
+    unsafe {
+        let lock: extern "system" fn(usize) = std::mem::transmute(b + LOCK);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(b + UNLOCK);
+        let lookup: extern "system" fn(u64, *mut u32, u32) -> usize = std::mem::transmute(b + LOOKUP);
+        let indexed_look: extern "system" fn(*mut u32, u32, u32) = std::mem::transmute(b + INDEXED_LOOK);
+        lock(b + NATIVE_LOCK);
+        let mut number = 0x3f_ffff;
+        let record = lookup(model, &mut number, 1);
+        let number = number & 0x3f_ffff;
+        if record != 0 && number != 0x3f_ffff && read::<u32>(record + 0x21c).is_some_and(|id| id != 0) {
+            for index in 0..96 {
+                let mut key = [0u32; 4];
+                indexed_look(key.as_mut_ptr(), number, index);
+                if key[0] == 0 { break; }
+                if key[2] & 0xf == 4 && !keys.contains(&key[0]) { keys.push(key[0]); }
+            }
+        }
+        unlock(b + NATIVE_LOCK);
+    }
+    keys.retain(|&key| spawn_preset_descriptor(model, key).is_some());
+    Some(keys)
+}
+
 /// Calls `title+rva` under the native lock.
 ///
 /// # Safety
@@ -247,12 +283,15 @@ fn enqueue_put_on(
     model: u64,
     item: u32,
     keyed: Option<(u32, u32)>,
+    preview: bool,
 ) -> queue::EnqueueResult {
-    QUEUE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .queue
-        .enqueue(ped, model, item, keyed)
+    let mut state = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if preview { state.queue.enqueue_preview(ped, model, item, keyed) }
+    else { state.queue.enqueue(ped, model, item, keyed) }
+}
+
+pub(crate) fn can_preview(ped: Guid, model: u64, item: u32) -> bool {
+    variants::known_wearable(ped, model, item) == Some(true)
 }
 
 /// Whether a queued apply still belongs to the look `items`/`variants`: its
@@ -307,6 +346,10 @@ impl queue::MetaPedOps for GameMetaPedOps<'_> {
 
     fn is_active_puppet(&mut self, ped: Guid, expected_model: u64) -> bool {
         crate::puppets::is_active_ped_puppet(ped, expected_model)
+    }
+
+    fn is_preview_actor(&mut self, ped: Guid, model: u64) -> bool {
+        crate::character_selection::owns_actor(ped, model)
     }
 
     fn is_ped_live(&mut self, ped: Guid) -> bool {
@@ -554,6 +597,17 @@ impl Dressed {
 /// Dresses `ped` in `items`, and takes off what it was given before that
 /// its player no longer wears.
 pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32], variants: &[(u32,u32)]) {
+    dress_target(m, dressed, ped, model, items, variants, false)
+}
+
+pub(crate) fn dress_preview(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, look: &Look) -> bool {
+    dress_target(m, dressed, ped, model, &look.items, &look.variants, true);
+    dressed.items == look.items && dressed.verified == look.items.len()
+        && dressed.variants == look.variants && dressed.variant_verified == look.variants.len()
+        && dressed.managed.iter().all(|item| look.items.contains(item))
+}
+
+fn dress_target(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32], variants: &[(u32,u32)], preview: bool) {
     let now = Instant::now();
     if dressed.ped != Some(ped) {
         if let Some(old) = dressed.ped {
@@ -603,7 +657,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
                         dressed.variant_attempts.retain(|&(i,_)| i != item);
                     } else if current.is_some() && has_variant_attempt(&dressed.variant_attempts, item) {
                         if let Some(ctx) = variant_context(ped, item, v) {
-                            match enqueue_put_on(ped, model, item, Some((ctx, v))) {
+                            match enqueue_put_on(ped, model, item, Some((ctx, v)), preview) {
                                 queue::EnqueueResult::Queued => {
                                     reserve_variant_attempt(&mut dressed.variant_attempts, item);
                                     variant_put += 1;
@@ -630,7 +684,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
                 let keyed = wanted.and_then(|v| variant_context(ped,item,v).map(|ctx|(ctx,v)));
                 let context_default = (keyed.is_none() && crate::world::model_of(m,ped)==Some(model))
                     .then(|| variant_context(ped,item,BASE_VARIANT)).flatten().map(|ctx|(ctx,BASE_VARIANT));
-                match enqueue_put_on(ped, model, item, keyed.or(context_default)) {
+                match enqueue_put_on(ped, model, item, keyed.or(context_default), preview) {
                     queue::EnqueueResult::Queued => {
                         put += 1;
                         if keyed.is_some() { variant_put += 1; }
