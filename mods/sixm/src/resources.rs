@@ -3530,6 +3530,14 @@ impl Runtime {
                     (Some(format!("{model:016x}")), crate::outfit::preset_of(ped).flatten().map(|p| format!("{p:08x}")))
                 }))
             })?;
+            let shared = self.shared.clone();
+            let mm = m.clone();
+            vm.function("selection", "bounds", move |_, index: usize| {
+                let info = index.checked_sub(1).and_then(|i| shared.borrow().selection_actors.get(i).copied().flatten());
+                let rect = info.and_then(|(model, ped)| crate::character_selection::projected_actor(&mm, model, ped));
+                Ok(rect.map_or((None, None, None, None, None, None), |[x, y, w, h, tx, ty]|
+                    (Some(x), Some(y), Some(w), Some(h), Some(tx), Some(ty))))
+            })?;
             for (name, spawn) in [("auth_hold", false), ("auth_spawn", true)] {
                 let shared = self.shared.clone();
                 vm.function("teleport", name, move |_, (x,y,z): (f32,f32,f32)| {

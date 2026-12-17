@@ -1,5 +1,5 @@
 use std::time::{Duration, Instant};
-use larp_mod_api::{Args, Guid, Mod, game, natives as n, script::{camera, entity}};
+use larp_mod_api::{Args, Guid, Mod, Vector3, game, natives as n, script::{camera, entity}};
 use crate::sky_cam::{self, Shot};
 
 #[derive(Default)]
@@ -21,6 +21,37 @@ fn view_towards(eye: [f32; 3], target: [f32; 3]) -> Option<Shot> {
     (horizontal > 0.1).then(|| Shot {
         pos: eye, pitch: z.atan2(horizontal), heading: (-x).atan2(y),
     })
+}
+
+pub(crate) fn projected_actor(m: &Mod, model: u64, ped: Guid) -> Option<[f32; 6]> {
+    let (lo, hi) = crate::ride::bounds(m, model)?;
+    let project = |offset| {
+        let at = entity::get_offset_from_entity_in_world_coords(m, ped, offset)?;
+        crate::nameplates::on_screen(m, at)
+    };
+    let inset_y = (lo[1] + hi[1]) * 0.5;
+    let mut points = Vec::with_capacity(8);
+    for x in [lo[0], hi[0]] {
+        for y in [lo[1], hi[1]] {
+            for z in [lo[2], hi[2]] {
+                if let Some(point) = project(Vector3::new(x, y, z)) {
+                    points.push(point);
+                }
+            }
+        }
+    }
+    let [left, top, right, bottom] = screen_rect(&points)?;
+    let (marker_x, marker_y) = project(Vector3::new((lo[0] + hi[0]) * 0.5, inset_y, hi[2] + 0.14))
+        .unwrap_or(((left + right) * 0.5, top - 0.035));
+    Some([(left + right) * 0.5, (top + bottom) * 0.5, right - left, bottom - top, marker_x, marker_y.max(0.)])
+}
+
+fn screen_rect(points: &[(f32, f32)]) -> Option<[f32; 4]> {
+    let &(x, y) = points.first()?;
+    let rect = points.iter().fold([x, y, x, y], |[left, top, right, bottom], &(x, y)| {
+        [left.min(x), top.min(y), right.max(x), bottom.max(y)]
+    });
+    (rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
 }
 
 impl Selection {
@@ -124,5 +155,11 @@ mod tests {
         assert_eq!(shot.heading, 0.);
         assert!(shot.pitch < 0.);
         assert!(view_towards([0.; 3], [0., 0., 1.]).is_none());
+    }
+
+    #[test]
+    fn selection_actor_rectangle_uses_all_projected_corners() {
+        assert_eq!(screen_rect(&[(0.2, 0.7), (0.32, 0.5), (0.23, 0.88)]), Some([0.2, 0.5, 0.32, 0.88]));
+        assert_eq!(screen_rect(&[(0.2, 0.7)]), None);
     }
 }
