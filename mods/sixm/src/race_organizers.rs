@@ -55,6 +55,8 @@ pub(crate) struct Want {
     pub at: [f32; 3],
     pub heading: f32,
     pub model: u64,
+    pub preset: Option<u32>,
+    pub idle: bool,
 }
 
 /// `race.organizers({{x=, y=, z=, heading=, model="hex"}, ...})`.
@@ -111,7 +113,14 @@ fn parse_within(
             _ => return Err(mlua::Error::runtime("an organizer's model is a hex string")),
         };
         if out.len() < most {
-            out.push(Want { at, heading: heading.rem_euclid(360.0), model });
+            let preset = if default.is_none() {
+                t.get::<Option<String>>("preset")?.map(|key| {
+                    u32::from_str_radix(&key, 16).ok().filter(|n| *n != 0 && key.len() == 8)
+                        .ok_or_else(|| mlua::Error::runtime("preset must be an eight-digit hex key"))
+                }).transpose()?
+            } else { None };
+            let idle = default.is_none() && t.get::<Option<bool>>("idle")?.unwrap_or(false);
+            out.push(Want { at, heading: heading.rem_euclid(360.0), model, preset, idle });
         }
     }
     Ok(out)
@@ -347,6 +356,9 @@ impl Organizers {
                 State::Asked { before, since } => match find(m, &o.want, &before, &held) {
                     Found::One(ped) => {
                         settle(m, ped, o.want.heading);
+                        if o.want.idle {
+                            let _ = m.call(n::TASK_STAND_STILL, &Args::new().guid(ped).int(-1));
+                        }
                         self.made += 1;
                         asking = false;
                         State::Here { ped, since: Instant::now(), held: false }
@@ -590,6 +602,14 @@ pub(crate) struct Placed {
 }
 
 impl Placed {
+    pub(crate) fn standing(&self, owner: &str) -> Vec<Option<(u64, Guid)>> {
+        self.by_owner.get(owner).map_or_else(Vec::new, |set| {
+            set.list.iter().map(|o| match o.state {
+                State::Here { ped, held: true, .. } => Some((o.want.model, ped)),
+                _ => None,
+            }).collect()
+        })
+    }
     /// What these sets hold, for the race's own set to keep away from.
     pub(crate) fn others(&self) -> Others {
         self.others_of(None)
@@ -686,7 +706,10 @@ fn ask(m: &Mod, w: &Want) -> Ask {
         || m.call(larp_mod_api::natives::IS_MODEL_A_PED, &larp_mod_api::Args::new().u64(w.model)).map(|r| r.bool()),
         || world::load_model(m, w.model),
         crate::pool::ped_snapshot,
-        || world::request_ped(m, w.model, at, w.heading),
+        || if let Some(preset) = w.preset {
+            if crate::outfit::spawn_preset_descriptor(w.model, preset).is_none() { return false; }
+            world::request_ped_with_preset(m, w.model, at, w.heading, Some(preset)).0
+        } else { world::request_ped(m, w.model, at, w.heading) },
     )
 }
 
@@ -850,7 +873,7 @@ mod tests {
     use super::*;
 
     fn spot(x: f32) -> Want {
-        Want { at: [x, 0.0, 0.0], heading: 0.0, model: DEFAULT_MODEL }
+        Want { at: [x, 0.0, 0.0], heading: 0.0, model: DEFAULT_MODEL, preset: None, idle: false }
     }
 
     fn lua_list(code: &str) -> mlua::Result<Vec<Want>> {
@@ -862,7 +885,7 @@ mod tests {
     #[test]
     fn a_placed_person_needs_a_model_and_a_list_has_at_most_sixteen() {
         let w = lua_list("return {{x=1, y=2, z=3, heading=-90, model='0c5b4035'}}").unwrap();
-        assert_eq!(w, [Want { at: [1.0, 2.0, 3.0], heading: 270.0, model: 0x0c5b_4035 }]);
+        assert_eq!(w, [Want { at: [1.0, 2.0, 3.0], heading: 270.0, model: 0x0c5b_4035, preset: None, idle: false }]);
         assert!(lua_list("return {{x=1, y=2, z=3}}").is_err(), "no model is refused, not made a visitor");
         assert!(lua_list("return {{x=1, y=2, z=3, model='zz'}}").is_err());
         assert!(lua_list("return {{x=1, y=2, z=3, model=5}}").is_err());
@@ -1079,8 +1102,8 @@ mod tests {
             .eval()
             .unwrap();
         let w = parse(&list, MOST).unwrap();
-        assert_eq!(w[0], Want { at: [1.0, 2.0, 3.0], heading: 0.0, model: DEFAULT_MODEL });
-        assert_eq!(w[1], Want { at: [4.0, 5.0, 6.0], heading: 270.0, model: 0x0c5b_4035 });
+        assert_eq!(w[0], Want { at: [1.0, 2.0, 3.0], heading: 0.0, model: DEFAULT_MODEL, preset: None, idle: false });
+        assert_eq!(w[1], Want { at: [4.0, 5.0, 6.0], heading: 270.0, model: 0x0c5b_4035, preset: None, idle: false });
         let bad: Table = lua.load("return {{x=1, y=2}}").eval().unwrap();
         assert!(parse(&bad, MOST).is_err());
         let bad: Table = lua.load("return {{x=1, y=2, z=3, model='zz'}}").eval().unwrap();

@@ -773,7 +773,7 @@ pub(crate) fn draw(m: &Mod) {
 
 /// Where the world point `at` is on the screen, as a share across and down,
 /// if the screen shows it.
-fn on_screen(m: &Mod, at: Vector3) -> Option<(f32, f32)> {
+pub(crate) fn on_screen(m: &Mod, at: Vector3) -> Option<(f32, f32)> {
     let (mut x, mut y) = (f32::NAN, f32::NAN);
     let visible = m
         .call(

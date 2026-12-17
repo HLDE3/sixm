@@ -334,6 +334,8 @@ fn slop_auth_requires_finite_nearby_ground_above_deep_water() {
 #[derive(Default)]
 struct Shared {
     slop_auth: SlopAuthLanding,
+    character_selection: crate::character_selection::Selection,
+    selection_actors: Vec<Option<(u64, larp_mod_api::Guid)>>,
     menu: MenuPages,
     /// This tick's typed text, for the resource that wants text.
     typed: String,
@@ -840,6 +842,7 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
             return Ok((false, Some("changed less than a second ago")));
         }
         sh.placed_changed.insert(owner.clone(), now);
+        if owner == "slop-core" { sh.selection_actors.clear(); }
         if want.is_empty() {
             sh.placed_peds.remove(&owner);
         } else {
@@ -849,7 +852,9 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
     })?;
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
     vm.function("peds", "clear", move |_, ()| {
-        shared.borrow_mut().placed_peds.remove(&owner);
+        let mut state = shared.borrow_mut();
+        state.placed_peds.remove(&owner);
+        if owner == "slop-core" { state.selection_actors.clear(); }
         Ok(true)
     })
 }
@@ -1820,6 +1825,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             rt.god.want(on);
         }
         shared.slop_auth.tick(m);
+        shared.character_selection.tick(m);
         drop(shared);
         rt.god.tick(m);
         // The keys changed hands: the left shows the panel of the one on top.
@@ -1840,6 +1846,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
         }
         {
             let mut s = rt.shared.borrow_mut();
+            s.selection_actors = rt.placed_peds.standing("slop-core");
             if let Some(car) = s.race_seat.take() {
                 // Out of the race (left, finished): a move to its grid not
                 // yet started never comes.
@@ -2388,7 +2395,11 @@ impl Runtime {
         s.map_marks.remove(name);
         // So do the people it placed: those that have stood their time at
         // once, the rest as they come.
-        if name == "slop-core" { s.slop_auth.release(m); }
+        if name == "slop-core" {
+            s.character_selection.stop(m);
+            s.selection_actors.clear();
+            s.slop_auth.release(m);
+        }
         s.release_peds(name);
         self.placed_peds.clear_owner(m, name);
 
@@ -3496,6 +3507,29 @@ impl Runtime {
         })?;
 
         if b.name == "slop-core" {
+            let shared = self.shared.clone();
+            let mm = m.clone();
+            vm.function("selection", "camera", move |_, (x,y,z,tx,ty,tz): (f32,f32,f32,f32,f32,f32)| {
+                Ok(shared.borrow_mut().character_selection.aim(&mm, [x,y,z], [tx,ty,tz]))
+            })?;
+            let shared = self.shared.clone();
+            let mm = m.clone();
+            vm.function("selection", "stop", move |_, ()| {
+                shared.borrow_mut().character_selection.stop(&mm);
+                Ok(())
+            })?;
+            let mm = m.clone();
+            vm.function("selection", "project", move |_, (x,y,z): (f32,f32,f32)| {
+                if ![x,y,z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0) { return Ok((None,None)); }
+                Ok(crate::nameplates::on_screen(&mm, Vector3::new(x,y,z)).map_or((None,None), |(x,y)| (Some(x),Some(y))))
+            })?;
+            let shared = self.shared.clone();
+            vm.function("selection", "actor", move |_, index: usize| {
+                let info = index.checked_sub(1).and_then(|i| shared.borrow().selection_actors.get(i).copied().flatten());
+                Ok(info.map_or((None,None), |(model,ped)| {
+                    (Some(format!("{model:016x}")), crate::outfit::preset_of(ped).flatten().map(|p| format!("{p:08x}")))
+                }))
+            })?;
             for (name, spawn) in [("auth_hold", false), ("auth_spawn", true)] {
                 let shared = self.shared.clone();
                 vm.function("teleport", name, move |_, (x,y,z): (f32,f32,f32)| {
@@ -4712,7 +4746,7 @@ mod input_tests {
     #[test]
     fn peds_place_shares_the_games_sixty_four_with_the_race_and_other_resources() {
         let (vm, shared) = people_vm("shop", true);
-        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1 };
+        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, idle: false };
         let want = |n: usize| vec![one; n];
         {
             let mut s = shared.borrow_mut();
@@ -4742,7 +4776,7 @@ mod input_tests {
     fn the_race_has_the_games_sixty_four_less_what_resources_placed() {
         let mut shared = Shared::default();
         assert_eq!(shared.race_room(), 64);
-        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1 };
+        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, idle: false };
         shared.placed_peds.insert("shop".into(), vec![one; 30]);
         assert_eq!(shared.race_room(), 34);
         shared.placed_peds.insert("bus".into(), vec![one; 16]);
@@ -4763,7 +4797,7 @@ mod input_tests {
     #[test]
     fn a_failed_start_takes_its_people_away_and_leaves_the_others() {
         let (vm, shared) = people_vm("taxi", true);
-        let other = crate::race_organizers::Want { at: [1.0; 3], heading: 0.0, model: 2 };
+        let other = crate::race_organizers::Want { at: [1.0; 3], heading: 0.0, model: 2, preset: None, idle: false };
         shared.borrow_mut().placed_peds.insert("bus".into(), vec![other]);
         // The first script places people; a later one fails to load.
         vm.load("first", &format!("assert(peds.place({}))", people(2, 0))).unwrap();
@@ -4783,7 +4817,7 @@ mod input_tests {
         let mut rt = Runtime::default();
         let taxi = larp_mod_api::Guid { low: 7, high: 1 };
         let bus = larp_mod_api::Guid { low: 8, high: 1 };
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1 };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, idle: false };
         for (name, ped) in [("people-stop-taxi", taxi), ("people-stop-bus", bus)] {
             let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
             placed_peds(&vm, &rt.shared, true).unwrap();
@@ -4820,7 +4854,7 @@ mod input_tests {
         use std::collections::BTreeMap;
         let m = larp_mod_api::Mod::new(&bare_host::API, "tick-told-test").unwrap();
         let (race_ped, shop_ped) = (larp_mod_api::Guid { low: 21, high: 1 }, larp_mod_api::Guid { low: 22, high: 1 });
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1 };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, idle: false };
         let mut placed = Placed::default();
         placed.stand("shop", want, shop_ped);
         let wants = BTreeMap::from([("shop".to_owned(), vec![want])]);
@@ -4844,7 +4878,7 @@ mod input_tests {
         use std::collections::BTreeMap;
         let m = larp_mod_api::Mod::new(&bare_host::API, "tick-running-test").unwrap();
         let ped = larp_mod_api::Guid { low: 23, high: 1 };
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1 };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, idle: false };
         let race = Organizers::default();
         let mut placed = Placed::default();
         // A list left behind by a resource that is not running makes no set.

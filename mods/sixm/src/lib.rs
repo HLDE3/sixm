@@ -135,6 +135,7 @@ mod things;
 mod held;
 mod titlecrash;
 mod scene;
+mod character_selection;
 #[cfg(windows)]
 mod call_gate;
 mod sdl_pad;
