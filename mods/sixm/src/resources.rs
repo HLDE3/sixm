@@ -3584,6 +3584,16 @@ impl Runtime {
             let shared = self.shared.clone();
             let mm = m.clone();
             vm.function("teleport", "auth_release", move |_, ()| { shared.borrow_mut().slop_auth.release(&mm); Ok(()) })?;
+            let mm = m.clone();
+            vm.function("teleport", "face", move |_, degrees: f32| {
+                if !degrees.is_finite() || !(0.0..360.0).contains(&degrees) {
+                    return Err(mlua::Error::runtime("invalid heading"));
+                }
+                Ok(game::player_ped(&mm).is_some_and(|ped| {
+                    game::in_any_vehicle(&mm, ped) == Some(false)
+                        && crate::world::set_heading(&mm, ped, degrees).is_some()
+                }))
+            })?;
         }
         // Going to a place (`crate::tp`, in stages when it is far).
         let from = b.name.clone();
