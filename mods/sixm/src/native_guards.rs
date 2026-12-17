@@ -42,6 +42,22 @@ pub(super) const LINK_GONE_BYTES: [u8; 26] = [
     0xE8, 0xB1, 0x0C, 0, 0, 0x31, 0xFF, 0xE9, 0x52, 0xFF, 0xFF, 0xFF,
 ];
 
+/// Finishes a melee update by resolving the task's pool handle and marking
+/// the record at +ECh. The pool slot was null at title+8119FD during an NPC
+/// fight on 2026-12-17. This is the last operation before the normal return.
+pub(super) const MELEE_RECORD_AT: usize = 0x81_19FD;
+pub(super) const MELEE_RECORD_BYTES: [u8; 47] = [
+    0x4C, 0x8B, 0x42, 0x28, // mov r8,[rdx+28h]
+    0x44, 0x8B, 0x52, 0x30, 0x45, 0x8B, 0x04, 0x88, 0x0F, 0xAF, 0x4A, 0x08,
+    0x48, 0x03, 0x0A, 0xC4, 0x42, 0x30, 0xF7, 0xC8, 0x45, 0x21, 0xD0,
+    0x45, 0x31, 0xD0, 0x44, 0x31, 0xC8, 0x44, 0x09, 0xC0,
+    0x48, 0x0F, 0x45, 0xCF, // cmovne rcx,rdi (zero on an invalid handle)
+    0x83, 0x89, 0xEC, 0, 0, 0, 0x02, // or dword [rcx+ECh],2
+];
+pub(super) const MELEE_RECORD_EXIT: [u8; 15] = [
+    0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5F, 0xC3,
+];
+
 pub(super) const VEHICLE_AT: usize = 0x35F_43BA;
 pub(super) const COLLISION_AT: usize = 0x505_AC22;
 pub(super) const COLLISION_BYTES: [u8; 19] = [
@@ -156,6 +172,25 @@ pub(super) fn link(resume: usize, gone: usize) -> Vec<u8> {
     let fallback = code.len();
     near_target(&mut code, absent, fallback);
     code.extend_from_slice(&jump(gone));
+    code
+}
+
+pub(super) fn melee_record(resume: usize, missing: usize) -> Vec<u8> {
+    let mut code = vec![0x48, 0x85, 0xD2]; // test rdx,rdx
+    let no_pool = conditional(&mut code, 0x84);
+    code.extend_from_slice(&MELEE_RECORD_BYTES[..4]);
+    code.extend_from_slice(&[0x4D, 0x85, 0xC0]); // test r8,r8
+    let no_tags = conditional(&mut code, 0x84);
+    code.extend_from_slice(&MELEE_RECORD_BYTES[4..40]);
+    code.extend_from_slice(&[0x48, 0x85, 0xC9]); // test rcx,rcx
+    let no_record = conditional(&mut code, 0x84);
+    code.extend_from_slice(&MELEE_RECORD_BYTES[40..]);
+    code.extend_from_slice(&jump(resume));
+    let fallback = code.len();
+    for branch in [no_pool, no_tags, no_record] {
+        near_target(&mut code, branch, fallback);
+    }
+    code.extend_from_slice(&jump(missing));
     code
 }
 
@@ -782,6 +817,29 @@ mod tests {
 
     extern "system" fn link_place(me: *const usize, out: *mut [u32; 4]) {
         unsafe { out.write([me.add(1).read() as u32, 2, 3, 4]); }
+    }
+
+    #[test]
+    fn melee_update_skips_missing_or_stale_records_and_marks_live_ones() {
+        let wrapper = [
+            0x57, 0x31, 0xFF, 0x31, 0xC9, 0x31, 0xC0, 0x41, 0xB9, 0x11, 0x0A, 0, 0,
+        ]; // push rdi; clear edi,ecx,eax; set r9d to the handle's tag mask
+        let h = Harness::new(&wrapper, &[0xB8, 1, 0, 0, 0, 0x5F, 0xC3], &[0x31, 0xC0, 0x5F, 0xC3], melee_record);
+        let mut record = [0u32; 0x100 / 4];
+        let tags = [0u32];
+        let mut pool = [0usize; 7];
+        pool[0] = record.as_mut_ptr() as usize;
+        unsafe {
+            assert_eq!(h.call(0, 0), 0);
+            assert_eq!(h.call(0, pool.as_ptr() as usize), 0);
+            pool[5] = tags.as_ptr() as usize;
+            pool[6] = 1;
+            assert_eq!(h.call(0, pool.as_ptr() as usize), 0);
+            assert_eq!(record[0xEC / 4], 0);
+            pool[6] = 0;
+            assert_eq!(h.call(0, pool.as_ptr() as usize), 1);
+            assert_eq!(record[0xEC / 4], 2);
+        }
     }
 
     #[test]

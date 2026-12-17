@@ -164,6 +164,15 @@ pub fn apply(m: &Mod) {
     } else {
         m.log("crashfix: linked object: the way out changed; no guard");
     }
+    let melee_at = base + guards::MELEE_RECORD_AT;
+    let melee_end = melee_at + guards::MELEE_RECORD_BYTES.len();
+    let mut melee_exit = [0; guards::MELEE_RECORD_EXIT.len()];
+    if crate::pool::copy(melee_end, &mut melee_exit) && melee_exit == guards::MELEE_RECORD_EXIT {
+        patch(m, "melee task record", melee_at, &guards::MELEE_RECORD_BYTES, guards::MELEE_RECORD_BYTES.len(),
+            &guards::melee_record(melee_end, melee_end));
+    } else {
+        m.log("crashfix: melee task record: the way out changed; no guard");
+    }
     let no_ground = unsafe { std::slice::from_raw_parts((base + guards::GROUND_NONE) as *const u8, guards::GROUND_NONE_BYTES.len()) };
     if no_ground == guards::GROUND_NONE_BYTES {
         patch(m, "ground check", base + guards::GROUND_AT, &guards::GROUND_BYTES, guards::GROUND_BYTES.len(),
@@ -356,6 +365,7 @@ pub(crate) fn install(what: &str, at: usize, expect: &[u8], len: usize, stub: &[
             "vehicle collision target" => "guard_collision",
             "vehicle part physics" => "guard_steer",
             "linked object" => "guard_link",
+            "melee task record" => "guard_melee",
             "ground check" => "guard_ground",
             "world unload" => "guard_destroy",
             "vehicle contact surface" => "guard_contact",
